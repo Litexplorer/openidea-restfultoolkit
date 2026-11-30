@@ -1,10 +1,10 @@
 id = "openidea.restful-toolkit"
 name = "Restful Toolkit"
-version = "0.4.4"
+version = "0.5.4"
 description = "Spring / JAX-RS / Kotlin / React route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints."
 authors = ["OpenIDEA contributors"]
 license = "Apache-2.0"
-change-notes = "0.4.4 — route search accepts .ext / ext: / fw: filters and tags each result with its source."
+change-notes = "0.5.4 — route search ignores the root path, and a missing component target falls back to the declaration line instead of failing the page."
 categories = ["tools"]
 engines.openidea = "^1.14"
 wasm = "dist/plugin.wasm"

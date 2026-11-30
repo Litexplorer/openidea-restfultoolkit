@@ -139,3 +139,13 @@ fn scan_any_dispatches_frontend_files_to_the_react_scanner() {
     let java = "@RestController\n@RequestMapping(\"/api\")\npublic class C {\n    @GetMapping(\"/a\")\n    public void a() {}\n}\n";
     assert_eq!(scan_any("src/C.java", java).len(), 1, "Java 仍走 Spring 扫描");
 }
+
+// 覆盖点：.js 里的 vue-router 配置走 Vue 扫描器，不会被 React 的空结果覆盖。
+#[test]
+fn scan_any_dispatches_vue_router_files() {
+    let js = "import Home from '../views/Home.vue'\nconst router = new VueRouter({ routes: [{ path: '/home', component: Home }] })\n";
+    let endpoints = scan_any("src/router/index.js", js);
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].path, "/home");
+    assert!(endpoints[0].react);
+}

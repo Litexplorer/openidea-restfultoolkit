@@ -22,6 +22,15 @@ React routes copy as paths only (no dev-server origin is inferred), and `Go to R
 Upgrading the plugin keeps an older but compatible index visible, and clears file signatures so the
 next refresh re-scans everything in place instead of showing an empty tree. Component files are not resolved; the jump targets the declaration.
 
+## Vue routes (vue-router 3/4)
+
+`.js` and `.ts` route configs are scanned for `createRouter({ routes: [...] })` (Vue 3) and
+`new VueRouter({ routes: [...] })` (Vue 2), including nested `children`, `path: ''`, absolute
+child paths and `components: { default: ... }`. `component: Home` is resolved through the
+file's default import and `() => import('@/views/X.vue')` / `require(['@/views/X'], resolve)`
+through the `@/` alias, so the jump lands on the `.vue` file; when a component cannot be resolved the jump falls back to the route
+declaration. Redirect-only entries are indexed as `redirect` without a jump target.
+
 ## Search filters
 
 Same-path routes from different files stay apart with a source filter in the Routes search:
@@ -30,7 +39,9 @@ Same-path routes from different files stay apart with a source filter in the Rou
 - `/playback ext:py` — explicit extension filter (`ext:ts`, `ext:tsx`, `ext:py`, `ext:java`, `ext:kt`)
 - `/playback fw:react` — framework filter (`react`, `spring`, `jaxrs`, `fastapi`)
 
-Every result carries a source tag (`[tsx] ANY /playback`), and a `.ext` suffix only filters when it
+Queries also match the source file and module name, so typing a folder such as `Web` or
+`RecommendPlatform` finds the routes declared there. Every result carries a source tag
+(`[tsx] ANY /playback`), and a `.ext` suffix only filters when it
 still leaves a hit; otherwise the query is retried literally, so real dotted paths such as
 `/api/report.json` keep working.
 

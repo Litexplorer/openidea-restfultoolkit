@@ -20,6 +20,8 @@ pub struct Endpoint {
     pub fastapi: bool,
     /// 来自 React 路由声明（`<Route>`、`createBrowserRouter` 等），索引里 framework 写 `react-router`。
     pub react: bool,
+    /// 来自 Vue 路由声明（`createRouter`/`new VueRouter`），索引里 framework 写 `vue-router`。
+    pub vue: bool,
     /// v7 `route(path, module, ...)` 的模块参数（相对 app 目录），索引据此生成第二跳位置。
     pub module: Option<String>,
 }
@@ -65,7 +67,9 @@ pub fn scan_any(path: &str, text: &str) -> Vec<Endpoint> {
         return scan_fastapi(text);
     }
     if is_frontend_path(path) {
-        return crate::react_router::scan(text);
+        let mut found = crate::react_router::scan(text);
+        found.extend(crate::vue_router::scan(text));
+        return found;
     }
     let spring = if path.ends_with(".kt") { scan_kotlin(text) } else { scan_file(text) };
     spring.into_iter().chain(scan_jaxrs(text)).collect()
@@ -138,6 +142,7 @@ pub fn scan_fastapi_with(text: &str, resolver: PrefixResolver<'_>) -> Vec<Endpoi
             jaxrs: false,
             fastapi: true,
             react: false,
+            vue: false,
             module: None,
         })
     }
@@ -391,6 +396,7 @@ impl Pending {
                     jaxrs: false,
                     fastapi: false,
                     react: false,
+                    vue: false,
                     module: None,
                 });
             }
@@ -504,6 +510,7 @@ pub fn scan_jaxrs(text: &str) -> Vec<Endpoint> {
                         jaxrs: true,
                         fastapi: false,
                         react: false,
+                        vue: false,
                         module: None,
                     });
                 }

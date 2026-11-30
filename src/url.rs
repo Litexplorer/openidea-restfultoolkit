@@ -48,7 +48,7 @@ pub fn join_url(base_url: &str, base_path: &str, method_path: &str) -> String {
 /// 参数：`base` 为完整 base URL，`framework` 为路由来源，`path` 为归一化路径。
 /// 核心流程：前端路由不推导 dev server 地址，只返回路径；其余拼完整 URL。
 pub fn route_url(base: &str, framework: &str, path: &str) -> String {
-    if framework == "react-router" {
+    if framework == "react-router" || framework == "vue-router" {
         return path.to_string();
     }
     join_url(base, "", path)
@@ -109,5 +109,6 @@ mod tests {
     fn react_routes_keep_only_the_path() {
         assert_eq!(route_url("http://localhost:5173", "react-router", "/users"), "/users");
         assert_eq!(route_url("http://localhost:8080", "spring", "/users"), "http://localhost:8080/users");
+        assert_eq!(route_url("http://localhost:5173", "vue-router", "/users"), "/users");
     }
 }

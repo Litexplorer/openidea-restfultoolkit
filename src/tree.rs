@@ -90,12 +90,12 @@ pub fn flatten(index: &RouteIndex) -> Vec<Node> {
         nodes.push(Node {
             key: route_key(route),
             parent: Some(class_key(&route.file)),
-            label: if route.framework == "react-router" {
+            label: if is_frontend(route) {
                 if route.handler.is_empty() { route.path.clone() } else { route.handler.clone() }
             } else {
                 format!("[{}] {}", route.method, route.handler)
             },
-            detail: Some(if route.framework == "react-router" {
+            detail: Some(if is_frontend(route) {
                 route.path.clone()
             } else {
                 format!("{} {}", route.method, route.path)
@@ -121,6 +121,12 @@ pub fn group_by_controller(nodes: Vec<Node>) -> Vec<Node> {
             Some(node)
         })
         .collect()
+}
+
+/// 参数：`route` 为一条路由。
+/// 核心流程：React / Vue 都属于前端路由：树里只显示组件名与路径，不带 HTTP 动词。
+fn is_frontend(route: &Route) -> bool {
+    matches!(route.framework.as_str(), "react-router" | "vue-router")
 }
 
 /// 参数：`files` 为索引里出现的文件路径。
@@ -167,7 +173,7 @@ pub fn module_of(file: &str) -> String {
         return dir.rsplit('/').find(|segment| !segment.is_empty()).unwrap_or("default").to_string();
     }
     // 前端：取 src 下第一层目录（src/pages/users.tsx → pages）；直接在 src 下时退回目录名。
-    if [".tsx", ".jsx", ".ts", ".js"].iter().any(|ext| file.ends_with(ext)) {
+    if is_frontend_file(file) {
         if let Some((_, rest)) = file.rsplit_once("/src/") {
             if let Some((first, _)) = rest.split_once('/') {
                 return first.to_string();
@@ -183,10 +189,24 @@ pub fn module_of(file: &str) -> String {
 }
 
 /// 参数：`file` 为文件路径。
-/// 核心流程：去目录、去扩展名，得到控制器类名（Kotlin `Foo.kt` 与 Java 同名规则相同）。
+/// 核心流程：前端路由文件用「src 后的相对路径」作节点名（`router/index`），避免一堆 `index`
+/// 看不出是哪个 Web；后端仍取类名（Kotlin `Foo.kt` 与 Java 同名规则相同）。
 pub fn class_name(file: &str) -> String {
+    if is_frontend_file(file) {
+        let relative = file.rsplit_once("/src/").map_or(file, |(_, rest)| rest);
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let dir = relative.rsplit_once('/').map_or("", |(dir, _)| dir);
+        return if dir.is_empty() { stem.to_string() } else { format!("{dir}/{stem}") };
+    }
     let name = file.rsplit('/').next().unwrap_or(file);
     name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string()
+}
+
+/// 参数：`file` 为文件路径。
+/// 核心流程：前端扩展名（ts/tsx/js/jsx）走前端分组规则。
+fn is_frontend_file(file: &str) -> bool {
+    [".tsx", ".jsx", ".ts", ".js"].iter().any(|ext| file.ends_with(ext))
 }
 
 /// 参数：`module` 为模块名。
@@ -331,6 +351,14 @@ mod tests {
     }
 
     #[test]
+    fn frontend_route_files_are_named_by_their_relative_path() {
+        assert_eq!(class_name("/p/Web/src/router/index.js"), "router/index");
+        assert_eq!(class_name("/p/src/routes.tsx"), "routes");
+        assert_eq!(class_name("/p/src/pages/App.tsx"), "pages/App");
+        assert_eq!(class_name("/p/src/main/java/a/UserController.java"), "UserController");
+    }
+
+    #[test]
     fn frontend_files_group_by_the_first_src_folder() {
         assert_eq!(module_of("/p/web/src/pages/users.tsx"), "pages");
         assert_eq!(module_of("/p/web/src/routes.tsx"), "src", "直接放在 src 下时退回目录名");
@@ -353,7 +381,7 @@ mod tests {
         };
         let nodes = flatten(&index);
         let labels: Vec<&str> = nodes.iter().map(|node| node.label.as_str()).collect();
-        assert_eq!(labels, ["Found 1 services", "pages", "App", "Users"]);
+        assert_eq!(labels, ["Found 1 services", "pages", "pages/App", "Users"]);
         assert_eq!(nodes.last().unwrap().detail.as_deref(), Some("/admin/users"));
     }
 }

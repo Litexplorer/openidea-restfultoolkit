@@ -22,12 +22,14 @@ pub mod fastapi;
 pub mod format;
 pub mod http;
 pub mod index;
+pub mod js_source;
 pub mod json_gen;
 pub mod params;
 pub mod react_router;
 pub mod scan;
 pub mod tree;
 pub mod url;
+pub mod vue_router;
 pub mod view;
 
 /// 运行期文案的语言包（键是英文原文，值是该语言的文案）。
@@ -210,6 +212,8 @@ impl Plugin for RestfulToolkit {
                 let (index, message, persisted) = refresh_index(ctx, "command")?;
                 let root = project_root(ctx).unwrap_or_default();
                 self.session_index = (!persisted).then_some((root, index));
+                // 手动重建后树不会自己重渲染，不刷新就会一直停在旧内容。
+                host::refresh_view(view::VIEW_ID);
                 Ok(Some(message))
             }
             CMD_PICK => Ok(Some(pick_command(ctx)?)),
@@ -265,7 +269,7 @@ impl SearchProvider for RestfulToolkit {
             index
                 .routes
                 .iter()
-                .filter(|route| matches_query(&route.path, needle))
+                .filter(|route| search_hit(route, needle))
                 .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
                 .cloned()
                 .collect()
@@ -297,18 +301,25 @@ impl SearchProvider for RestfulToolkit {
             .into_iter()
             .take(limit)
             .map(|route| {
-                let (file, line) = jump_location(&route);
-                let line = line.saturating_sub(1);
-                let description = match &route.jump {
-                    Some(jump) => jump.file.clone(),
-                    None => format!("{}:{}", route.file, route.line),
+                // 失效的组件目标会让宿主整页校验失败（表现为「没有候选」），退回声明位置。
+                let jump_alive = route.jump.as_ref().is_some_and(|jump| {
+                    ctx.project().is_some_and(|project| project.exists(&jump.file).unwrap_or(false))
+                });
+                let (file, line1) = match (&route.jump, jump_alive) {
+                    (Some(jump), true) => (jump.file.clone(), jump.line),
+                    _ => (route.file.clone(), route.line),
+                };
+                let line = line1.saturating_sub(1);
+                let description = match (&route.jump, jump_alive) {
+                    (Some(jump), true) => jump.file.clone(),
+                    _ => format!("{}:{}", route.file, route.line),
                 };
                 SearchItem {
                     id: tree::route_key(&route),
                     title: format!("[{}] {} {}", route_tag(&route), route.method, route.path),
                     description: Some(description),
                     target: SearchTarget::Location(Location {
-                        path: file.to_string(),
+                        path: file,
                         range: Range::new(Position::new(line, 0), Position::new(line, 0)),
                     }),
                 }
@@ -349,18 +360,32 @@ fn matches_query(path: &str, needle: &str) -> bool {
     let needle = needle.to_lowercase();
     if needle.contains('*') {
         wildcard(&needle, &path)
-        } else {
-        path.contains(&needle) || needle.contains(&path) || needle.contains(literal_prefix(&path))
+    } else {
+        // 根路径 `/` 的「反向包含」会把任何查询都命中，必须排除空路径与前缀。
+        let literal = literal_prefix(&path);
+        path.contains(&needle)
+            || (path != "/" && !path.is_empty() && needle.contains(&path))
+            || (!literal.is_empty() && needle.contains(literal))
     }
 }
 
 /// 参数：`path` 为路由路径。
 /// 核心流程：截到第一个 `{` 之前（去掉尾部 `/`），用来把「贴进来的完整 URL」按字面前缀命中。
+/// 参数：`route` 为一条路由，`needle` 为搜索词。
+/// 核心流程：路径、声明文件、跳转目标文件与模块名都参与匹配，便于按目录名找路由。
+pub(crate) fn search_hit(route: &index::Route, needle: &str) -> bool {
+    matches_query(&route.path, needle)
+        || matches_query(&route.file, needle)
+        || matches_query(route_file(route), needle)
+        || matches_query(&tree::module_of(&route.file), needle)
+}
+
 fn literal_prefix(path: &str) -> &str {
-    match path.find('{') {
-        Some(at) => path[..at].trim_end_matches('/'),
+    let head = match path.find('{') {
+        Some(at) => &path[..at],
         None => path,
-    }
+    };
+    head.trim_end_matches('/')
 }
 
 /// 搜索过滤器：按来源扩展名或框架收窄结果。
@@ -381,6 +406,7 @@ fn ext_filter(token: &str) -> Option<&'static str> {
         "py" => "py",
         "java" => "java",
         "kt" => "kt",
+        "vue" => "vue",
         _ => return None,
     })
 }
@@ -390,6 +416,7 @@ fn ext_filter(token: &str) -> Option<&'static str> {
 fn framework_filter(token: &str) -> Option<&'static str> {
     Some(match token.to_ascii_lowercase().as_str() {
         "react" => "react-router",
+        "vue" => "vue-router",
         "spring" => "spring",
         "jaxrs" => "jaxrs",
         "fastapi" => "fastapi",
@@ -864,6 +891,8 @@ pub(crate) fn search(index: &index::RouteIndex, query: &str, limit: usize) -> Ve
             || route.path.to_lowercase().contains(&needle)
             || route.method.to_lowercase().contains(&needle)
             || route.handler.to_lowercase().contains(&needle)
+            || route.file.to_lowercase().contains(&needle)
+            || route_file(route).to_lowercase().contains(&needle)
     };
     let collect = |needle: &str, filter: Option<RouteFilter>| -> Vec<&index::Route> {
         index
@@ -1554,6 +1583,7 @@ fn looks_like_route_source(text: &str) -> bool {
     ROUTE_MARKERS.iter().any(|marker| text.contains(marker))
         || looks_like_fastapi(text)
         || react_router::looks_like_route_file(text)
+        || vue_router::looks_like_route_file(text)
 }
 
 /// 参数：`text` 为文件全文。
@@ -2187,6 +2217,14 @@ public class UserController {
     }
 
     #[test]
+    fn rebuilding_the_index_refreshes_the_view() {
+        let host = MockHost::install();
+        host.add_file("src/UserController.java", CONTROLLER);
+        RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
+        assert_eq!(host.refreshed_views(), vec![view::VIEW_ID.to_string()], "重建后要重渲染树");
+    }
+
+    #[test]
     fn refresh_index_rescans_only_changed_files_and_starts_a_task() {        let host = MockHost::install();
         host.add_file("src/A.java", CONTROLLER);
         host.add_file("src/B.java", &CONTROLLER.replace("/v1/users/{id}", "/v1/others"));
@@ -2308,6 +2346,45 @@ public class UserController {
         assert_eq!(plugin.search("routes", "/playback fw:react", 10, &host.invocation()).unwrap().items.len(), 1);
         let spring = plugin.search("routes", "/playback fw:spring", 10, &host.invocation()).unwrap();
         assert_eq!(spring.items[0].title, "[java] ANY /playback");
+    }
+
+    #[test]
+    fn a_root_route_does_not_match_every_query() {
+        assert!(!matches_query("/", "/business_scene"), "根路径不能被任何查询命中");
+        assert!(matches_query("/", "/"));
+        assert!(matches_query("/business_scene", "/business_scene"));
+    }
+
+    #[test]
+    fn a_missing_component_target_falls_back_to_the_declaration() {
+        let host = MockHost::install();
+        let mut route = route_of("/business_scene", "/project/src/router/index.js", "vue-router");
+        route.jump = Some(index::Jump { file: "/project/src/views/gone.vue".into(), line: 1 });
+        store_routes(&host, vec![route]);
+        let page = RestfulToolkit::default().search("routes", "/business_scene", 10, &host.invocation()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let SearchTarget::Location(location) = &page.items[0].target else { panic!("应可跳转") };
+        assert_eq!(location.path, "/project/src/router/index.js", "组件目标缺失时退回声明位置");
+    }
+
+    #[test]
+    fn search_matches_the_source_directory_and_module() {
+        let host = MockHost::install();
+        store_routes(
+            &host,
+            vec![route_of("/config", "/project/RecommendPlatform/Web/src/router/index.js", "vue-router")],
+        );
+        let mut plugin = RestfulToolkit::default();
+        for query in ["web", "RecommendPlatform", "router", "/config"] {
+            assert_eq!(
+                plugin.search("routes", query, 10, &host.invocation()).unwrap().items.len(),
+                1,
+                "按目录或模块名也应命中：{query}"
+            );
+        }
+        let route = route_of("/config", "/root/job/helios/tools/RecommendPlatform/Web/src/router/index.js", "vue-router");
+        assert!(search_hit(&route, "Web"));
+        assert!(search_hit(&route, "RecommendPlatform"));
     }
 
     #[test]
@@ -3162,6 +3239,36 @@ export default [
         let SearchTarget::Location(location) = &item.target else { panic!("搜索结果应可跳转") };
         assert_eq!(location.path, "/project/app/routes/clipped/index.tsx");
         assert_eq!(item.description.as_deref(), Some("/project/app/routes/clipped/index.tsx"));
+    }
+
+    #[test]
+    fn vue_routes_index_and_jump_to_the_component() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/src/router/index.js",
+            "import Home from '../views/Home.vue'\nconst router = createRouter({ routes: [{ path: '/home', component: Home }] })\n",
+        );
+        host.add_file("/project/src/views/Home.vue", "<template><div /></template>\n");
+        RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
+        let route = current_index(&host).routes.into_iter().find(|route| route.path == "/home").expect("Vue 路由应进索引");
+        assert_eq!(route.framework, "vue-router");
+        assert_eq!(route.handler, "Home");
+        assert_eq!(route.jump.as_ref().expect("组件目标").file, "/project/src/views/Home.vue");
+
+        let page = RestfulToolkit::default().search("routes", "/home", 10, &host.invocation()).unwrap();
+        assert_eq!(page.items[0].title, "[vue] ANY /home", "来源标签取组件文件扩展名");
+        assert_eq!(
+            RestfulToolkit::default().search("routes", "/home fw:vue", 10, &host.invocation()).unwrap().items.len(),
+            1
+        );
+        assert_eq!(
+            RestfulToolkit::default().search("routes", "/home ext:vue", 10, &host.invocation()).unwrap().items.len(),
+            1
+        );
+
+        host.answer_next_prompt(Some(&[tree::route_key(&route).as_str()]));
+        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        assert_eq!(host.opened_locations(), vec![("/project/src/views/Home.vue".to_string(), 0, 0)]);
     }
 
     #[test]

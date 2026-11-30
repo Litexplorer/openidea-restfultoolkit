@@ -2,6 +2,10 @@
 //!
 //! 纯文本扫描，不依赖 TS/JSX 解析器：逐字符跳过注释与字符串，只在路由声明处取值。
 
+use crate::js_source::{
+    array_range, attr_true, backtick, balanced_end, is_attr_char, is_attr_start, object_field, path_literal, quoted,
+    resolve_route_path, skip_comment, skip_string, skip_ws, trim_span, LineIndex,
+};
 use crate::scan::{Endpoint, HttpMethod};
 use crate::url;
 
@@ -27,61 +31,6 @@ pub fn scan(text: &str) -> Vec<Endpoint> {
     scan_route_objects(text, &lines, &mut out);
     scan_route_dsl(text, &lines, &mut out);
     out
-}
-
-/// 行号索引：把字节偏移换算成 1 基行号。
-struct LineIndex {
-    starts: Vec<usize>,
-}
-
-impl LineIndex {
-    /// 参数：`text` 为源码全文。
-    /// 核心流程：记录每行起点（首行 0 与每个换行后的位置）。
-    fn new(text: &str) -> Self {
-        let mut starts = vec![0usize];
-        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-        Self { starts }
-    }
-
-    /// 参数：`pos` 为字节偏移。
-    /// 核心流程：二分最后一个不大于 `pos` 的行起点，返回 1 基行号。
-    fn line(&self, pos: usize) -> u32 {
-        match self.starts.binary_search(&pos) {
-            Ok(i) => i as u32 + 1,
-            Err(i) => i as u32,
-        }
-    }
-}
-
-/// 参数：`text` 与引号起始位置 `open`。
-/// 核心流程：按引号类型扫到配对的收尾引号，返回收尾之后的位置；未闭合返回末尾。
-fn skip_string(text: &str, open: usize) -> usize {
-    let quote = text.as_bytes()[open];
-    let mut i = open + 1;
-    while i < text.len() {
-        let b = text.as_bytes()[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if b == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    text.len()
-}
-
-/// 参数：`text` 与当前位置 `i`。
-/// 核心流程：命中 `//` 或 `/*` 时返回注释之后的位置，否则返回 None。
-fn skip_comment(text: &str, i: usize) -> Option<usize> {
-    if text[i..].starts_with("//") {
-        return Some(text[i..].find('\n').map_or(text.len(), |n| i + n));
-    }
-    if text[i..].starts_with("/*") {
-        return Some(text[i + 2..].find("*/").map_or(text.len(), |n| i + 2 + n + 2));
-    }
-    None
 }
 
 /// 参数：`text` 与 `<` 的字节位置 `start`。
@@ -110,69 +59,10 @@ fn find_tag_end(text: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// 参数：`text` 与左括号位置 `open`。
-/// 核心流程：按同类括号配平，返回右括号之后的位置。
-fn balanced_end(text: &str, open: usize) -> Option<usize> {
-    let open_b = *text.as_bytes().get(open)?;
-    let close_b = match open_b {
-        b'{' => b'}',
-        b'(' => b')',
-        b'[' => b']',
-        _ => return None,
-    };
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < text.len() {
-        if let Some(next) = skip_comment(text, i) {
-            i = next;
-            continue;
-        }
-        let b = text.as_bytes()[i];
-        if b == b'"' || b == b'\'' || b == b'`' {
-            i = skip_string(text, i);
-            continue;
-        }
-        if b == open_b {
-            depth += 1;
-        } else if b == close_b {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i + 1);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 /// 一个 JSX 属性（值保留原文，可能带引号或花括号）。
 struct Attr {
     name: String,
     value: String,
-}
-
-/// 参数：标签起始位置与字节。
-/// 核心流程：属性名只由字母、数字、`_`、`$`、`-` 组成。
-fn is_attr_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
-}
-
-/// 参数：同上。
-fn is_attr_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'-'
-}
-
-/// 参数：`text` 与位置 `i`。
-/// 核心流程：跳过空白，返回第一个非空白字节位置。
-fn skip_ws(text: &str, mut i: usize) -> usize {
-    while i < text.len() {
-        let ch = text[i..].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            break;
-        }
-        i += ch.len_utf8();
-    }
-    i
 }
 
 /// 参数：`text` 与值起点 `start`。
@@ -248,68 +138,6 @@ fn tag_attrs(tag: &str) -> Vec<Attr> {
         }
     }
     out
-}
-
-/// 参数：`value` 为属性值原文。
-/// 核心流程：剥掉一层引号；花括号表达式里再剥引号或反引号；模板串含 `${` 视为未解析。
-fn path_literal(value: &str) -> Option<(String, bool)> {
-    let raw = value.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(inner) = quoted(raw) {
-        return Some((inner, true));
-    }
-    let expr = raw.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')).map(str::trim).unwrap_or(raw);
-    if let Some(inner) = quoted(expr) {
-        return Some((inner, true));
-    }
-    if let Some(inner) = backtick(expr) {
-        let resolved = !inner.contains("${");
-        return Some((inner, resolved));
-    }
-    Some((expr.to_string(), false))
-}
-
-/// 参数：`text` 为一段文本。
-/// 核心流程：首尾是同一对单双引号时返回中间内容。
-fn quoted(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[bytes.len() - 1] == bytes[0] {
-        return Some(text[1..text.len() - 1].to_string());
-    }
-    None
-}
-
-/// 参数：`text` 为一段文本。
-/// 核心流程：首尾是反引号时返回中间内容。
-fn backtick(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    (bytes.len() >= 2 && bytes[0] == b'`' && bytes[bytes.len() - 1] == b'`').then(|| text[1..text.len() - 1].to_string())
-}
-
-/// 参数：`value` 为布尔属性原文。
-/// 核心流程：无值或 `{true}` 算 true，其余算 false。
-fn attr_true(value: &str) -> bool {
-    let raw = value.trim();
-    if raw.is_empty() {
-        return true;
-    }
-    let inner = raw.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')).map(str::trim).unwrap_or(raw);
-    inner == "true"
-}
-
-/// 参数：`parent` 为父级前缀，`raw` 为子路由路径原文。
-/// 核心流程：绝对路径重置前缀，相对路径接在父级后面，最后统一归一化。
-fn resolve_route_path(parent: &str, raw: &str) -> String {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return url::normalize_path(parent);
-    }
-    if raw.starts_with('/') {
-        return url::normalize_path(raw);
-    }
-    url::normalize_path(&format!("{parent}/{raw}"))
 }
 
 /// 参数：属性表。
@@ -499,86 +327,6 @@ fn object_spans(slice: &str) -> Vec<RouterObject> {
     objects
 }
 
-/// 参数：`inner` 为一个对象字面量内部的文本，`key` 为字段名。
-/// 核心流程：只认对象顶层的 `key:`；键可带单双引号；返回值原文（可能含引号或花括号）。
-fn object_field(inner: &str, key: &str) -> Option<String> {
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < inner.len() {
-        if let Some(next) = skip_comment(inner, i) {
-            i = next;
-            continue;
-        }
-        let b = inner.as_bytes()[i];
-        if b == b'"' || b == b'\'' || b == b'`' {
-            let end = skip_string(inner, i);
-            if depth == 0 && b != b'`' && &inner[i + 1..end.saturating_sub(1)] == key {
-                let after = skip_ws(inner, end);
-                if inner.as_bytes().get(after) == Some(&b':') {
-                    return field_value(inner, skip_ws(inner, after + 1));
-                }
-            }
-            i = end;
-            continue;
-        }
-        match b {
-            b'{' | b'(' | b'[' => {
-                depth += 1;
-                i += 1;
-                continue;
-            }
-            b'}' | b')' | b']' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth == 0 && is_attr_start(b) {
-            let name_start = i;
-            while i < inner.len() && is_attr_char(inner.as_bytes()[i]) {
-                i += 1;
-            }
-            if &inner[name_start..i] == key {
-                let after = skip_ws(inner, i);
-                if inner.as_bytes().get(after) == Some(&b':') {
-                    return field_value(inner, skip_ws(inner, after + 1));
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// 参数：`text` 与字段值起点。
-/// 核心流程：引号/括号值按配对收尾，裸值读到顶层逗号或换行，返回去空白后的原文。
-fn field_value(text: &str, start: usize) -> Option<String> {
-    let first = *text.as_bytes().get(start)?;
-    if first == b'"' || first == b'\'' {
-        let end = skip_string(text, start);
-        return Some(text[start..end].to_string());
-    }
-    if first == b'{' || first == b'[' || first == b'(' {
-        let end = balanced_end(text, start).unwrap_or(text.len());
-        return Some(text[start..end].to_string());
-    }
-    let mut i = start;
-    let mut depth = 0usize;
-    while i < text.len() {
-        let b = text.as_bytes()[i];
-        match b {
-            b'{' | b'(' | b'[' => depth += 1,
-            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
-            b',' | b'\n' if depth == 0 => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    Some(text[start..i].trim().to_string())
-}
-
 /// 参数：`inner` 为路由对象内部文本。
 /// 核心流程：`element`/`Component` 先取组件名，其次 `lazy` 的 import 模块名。
 fn object_component(inner: &str) -> Option<String> {
@@ -614,6 +362,7 @@ fn push_react(
         jaxrs: false,
         fastapi: false,
         react: true,
+        vue: false,
         module,
     });
 }
@@ -769,18 +518,6 @@ fn call_args(text: &str, open: usize, close: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// 参数：`text` 与字节区间。
-/// 核心流程：去掉区间两端的 ASCII 空白。
-fn trim_span(text: &str, (mut start, mut end): (usize, usize)) -> (usize, usize) {
-    while start < end && text.as_bytes()[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    while end > start && text.as_bytes()[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    (start, end)
-}
-
 /// 参数：`text` 与一个参数区间。
 /// 核心流程：字面量参数返回（内容，是否可静态解析）；数组与动态表达式返回 None。
 fn literal_at(text: &str, span: (usize, usize)) -> Option<(String, bool)> {
@@ -793,17 +530,6 @@ fn literal_at(text: &str, span: (usize, usize)) -> Option<(String, bool)> {
         return None;
     }
     path_literal(raw)
-}
-
-/// 参数：`text` 与一个参数区间。
-/// 核心流程：区间是数组字面量时返回其内部 `[start, end)`，否则 None。
-fn array_range(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
-    let (start, end) = trim_span(text, span);
-    if text.as_bytes().get(start) != Some(&b'[') {
-        return None;
-    }
-    let close = balanced_end(text, start)?.min(end);
-    Some((start + 1, close.saturating_sub(1)))
 }
 
 /// 参数：`text` 与模块参数区间（第二个字符串参数）。

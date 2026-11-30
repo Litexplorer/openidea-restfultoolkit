@@ -143,7 +143,9 @@ fn routes_from(file: &str, text: &str, endpoints: Vec<scan::Endpoint>) -> Vec<Ro
             line: endpoint.line,
             file: file.to_string(),
             unresolved: endpoint.unresolved,
-            framework: if endpoint.react {
+            framework: if endpoint.vue {
+                "vue-router".to_string()
+            } else if endpoint.react {
                 "react-router".to_string()
             } else if endpoint.fastapi {
                 "fastapi".to_string()
@@ -217,6 +219,13 @@ fn sanitize_unresolved(raw: &str) -> String {
 /// 核心流程：以配置文件所在目录为基准拼接，展开 `.` 与 `..`，保留绝对路径。
 fn resolve_module(file: &str, module: &str) -> String {
     let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    // Vue 约定：`@/` 与 `~/` 指向 src 目录。
+    for alias in ["@/", "~/"] {
+        if let Some(rest) = module.strip_prefix(alias) {
+            let prefix = file.split_once("/src/").map_or("", |(before, _)| before);
+            return format!("{prefix}/src/{rest}");
+        }
+    }
     let absolute = module.starts_with('/') || dir.starts_with('/');
     let segments = if module.starts_with('/') {
         module.split('/').collect::<Vec<_>>()
@@ -408,6 +417,15 @@ mod tests {
         let index = RouteIndex::from_files(vec![("/project/app/routes.ts".into(), text.into())]);
         let files: Vec<&str> = index.routes.iter().map(|route| route.jump.as_ref().unwrap().file.as_str()).collect();
         assert_eq!(files, ["/project/app/routes/clipped/index.tsx", "/project/shared/page.tsx"]);
+    }
+
+    #[test]
+    fn vue_component_imports_become_jump_targets() {
+        let text = "import Home from '../views/Home.vue'\nconst router = createRouter({ routes: [{ path: '/home', component: Home }, { path: '/x', component: () => import('@/views/X') }] })\n";
+        let index = RouteIndex::from_files(vec![("/project/src/router/index.js".into(), text.into())]);
+        let files: Vec<&str> =
+            index.routes.iter().map(|route| route.jump.as_ref().expect("组件要有跳转目标").file.as_str()).collect();
+        assert_eq!(files, ["/project/src/views/Home.vue", "/project/src/views/X.vue"]);
     }
 
     #[test]

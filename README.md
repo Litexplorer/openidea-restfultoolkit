@@ -66,6 +66,19 @@ message reports how many were excluded. When the project root has several first-
 produce routes, the tree (and the `Ctrl+Alt+N` picker) prefixes entries with the
 sub-project name.
 
+## Permissions and why
+
+The plugin asks for the smallest set its commands need. Everything optional can be refused one by
+one; the plugin then degrades with a readable message instead of failing.
+
+| Capability | Why |
+|---|---|
+| `project.read`, `editor.read` | Scan project files as plain text (no PSI) and read the editor at the caret to resolve the route under it |
+| `events`, `files-changed` | Refresh the route index incrementally when sources change |
+| `storage` | Keep the route index per project between sessions; it never leaves the machine |
+| `clipboard` | Copy Full URL, Copy Query Param and Copy RequestBody JSON write to the clipboard |
+| `net:localhost`, `net.http:localhost` | **Send Request** calls the local dev server (default `http://localhost:8080`) and shows the JSON response. Nothing outside loopback is contacted |
+
 ## Commands
 
 - `Restful Toolkit: Rebuild Route Index` — full rebuild (diagnostics in `<plugin dir>/diagnostics.json`)

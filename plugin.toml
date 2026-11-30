@@ -1,11 +1,11 @@
-id = "openidea.restful-toolkit"
+id = "litexplorer.restful-toolkit"
 name = "Restful Toolkit"
 version = "0.5.4"
 description = "Spring / JAX-RS / Kotlin / React route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints."
 authors = ["OpenIDEA contributors"]
 license = "Apache-2.0"
 change-notes = "0.5.4 — route search ignores the root path, and a missing component target falls back to the declaration line instead of failing the page."
-categories = ["tools"]
+categories = ["frameworks", "tools"]
 engines.openidea = "^1.14"
 wasm = "dist/plugin.wasm"
 # The commands are declared below, so Find Action lists them before the code

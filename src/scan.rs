@@ -748,10 +748,10 @@ fn jaxrs_method(name: &str) -> Option<HttpMethod> {
 }
 
 /// 参数：`line` 为一行源码。
-/// 核心流程：出现独立单词 class/interface/enum/record 即视为类型声明。
-fn is_type_line(line: &str) -> bool {
+/// 核心流程：出现独立单词 class/interface/enum/record/object 即视为类型声明。
+pub(crate) fn is_type_line(line: &str) -> bool {
     line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| matches!(word, "class" | "interface" | "enum" | "record"))
+        .any(|word| matches!(word, "class" | "interface" | "enum" | "record" | "object"))
 }
 
 /// 参数：`line` 为一行源码（已去首尾空白）。

@@ -49,18 +49,23 @@ pub(crate) fn skip_string(text: &str, open: usize) -> usize {
 
 /// 参数：`text` 与当前位置 `i`。
 /// 核心流程：命中 `//` 或 `/*` 时返回注释之后的位置，否则返回 None。
+/// 只按字节比较与查找：`i` 可能落在多字节字符中间，按 `str` 切片会 panic。
 pub(crate) fn skip_comment(text: &str, i: usize) -> Option<usize> {
-    if text[i..].starts_with("//") {
-        return Some(text[i..].find('\n').map_or(text.len(), |n| i + n));
+    let rest = text.as_bytes().get(i..)?;
+    if rest.starts_with(b"//") {
+        return Some(rest.iter().position(|b| *b == b'\n').map_or(text.len(), |n| i + n));
     }
-    if text[i..].starts_with("/*") {
-        return Some(text[i + 2..].find("*/").map_or(text.len(), |n| i + 2 + n + 2));
+    if rest.starts_with(b"/*") {
+        return Some(
+            rest[2..].windows(2).position(|w| w == b"*/").map_or(text.len(), |n| i + 2 + n + 2),
+        );
     }
     None
 }
 
 /// 参数：`text` 与左括号位置 `open`。
 /// 核心流程：按同类括号配平，返回右括号之后的位置。
+/// 无括号可配时按整字符前进，保证下一次 `text[i..]` 落在字符边界上。
 pub(crate) fn balanced_end(text: &str, open: usize) -> Option<usize> {
     let open_b = *text.as_bytes().get(open)?;
     let close_b = match open_b {
@@ -83,13 +88,18 @@ pub(crate) fn balanced_end(text: &str, open: usize) -> Option<usize> {
         }
         if b == open_b {
             depth += 1;
-        } else if b == close_b {
+            i += 1;
+            continue;
+        }
+        if b == close_b {
             depth -= 1;
             if depth == 0 {
                 return Some(i + 1);
             }
+            i += 1;
+            continue;
         }
-        i += 1;
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
     None
 }

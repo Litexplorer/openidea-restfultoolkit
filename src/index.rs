@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::js_source;
 use crate::scan::{self, HttpMethod};
 use crate::url;
 
@@ -40,7 +41,7 @@ pub struct RouteIndex {
 
 impl RouteIndex {
     /// 参数：`files` 为（文件路径，文件文本）列表，路径原样记录进 `Route::file`。
-    /// 核心流程：逐文件扫描映射 → 取该端点上方最近的类级 `@RequestMapping` 当前缀 →
+    /// 核心流程：逐文件扫描映射 → 取该端点所属类型声明上的 `@RequestMapping` 当前缀 →
     /// `url::join_url` 拼成完整路径 → 丢弃非法或重复的路由（按文件+方法+路径+行去重）。
     pub fn from_files(files: Vec<(String, String)>) -> Self {
         let mut routes: Vec<Route> = Vec::new();
@@ -174,18 +175,96 @@ pub fn signature(text: &str) -> u64 {
     hash
 }
 
+/// 参数：`line` 为一行源码。
+/// 核心流程：这一行带的是不是类级 `@RequestMapping`；是则返回它括号内第一个双引号串。
+fn class_mapping_on(line: &str) -> Option<String> {
+    if !line.contains("RequestMapping") {
+        return None;
+    }
+    scan::first_quoted(line)
+}
+
+/// 参数：一行源码。
+/// 核心流程：跳过字符串与注释后统计花括号走向：`}` 记 +1、`{` 记 -1。
+/// 从端点往文件头回看时，累计为负的那一行就是打开了外层块的 `{`。
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut i = 0usize;
+    while i < line.len() {
+        if let Some(next) = js_source::skip_comment(line, i) {
+            i = next;
+            continue;
+        }
+        let b = line.as_bytes()[i];
+        if b == b'"' || b == b'\'' || b == b'`' {
+            i = js_source::skip_string(line, i);
+            continue;
+        }
+        match b {
+            b'}' => delta += 1,
+            b'{' => delta -= 1,
+            _ => {}
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    delta
+}
+
+/// 参数：`lines` 为全文按行切分，`open` 为发生作用域嵌套的那一行下标。
+/// 核心流程：从该行开始向上找类型声明；命中就看同行与上方注解块里的 `@RequestMapping`。
+fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
+    let mut i = open;
+    loop {
+        let cur = lines[i].trim();
+        if scan::is_type_line(cur) {
+            if let Some(found) = class_mapping_on(cur) {
+                return Some(found);
+            }
+            // 声明上方的注解块（可夹空行与注释行）
+            let mut j = i;
+            while j > 0 {
+                let prev = lines[j - 1].trim();
+                if let Some(found) = class_mapping_on(prev) {
+                    return Some(found);
+                }
+                if prev.starts_with('@') || prev.is_empty() || prev.starts_with("//") || prev.starts_with('*') {
+                    j -= 1;
+                    continue;
+                }
+                break;
+            }
+            return None;
+        }
+        if i == 0 || open - i >= 5 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
 /// 参数：`text` 为文件全文，`line` 为该端点注解所在的 1 基行号。
-/// 核心流程：从上一行往上找最近的含 `RequestMapping` 的行，取其括号内第一个双引号串；
-/// 找不到返回空串，此时方法路径按绝对路径处理。
+/// 核心流程：从端点往文件头按花括号回看，每跨进一个外层块就认它的类型声明，
+/// 取该声明（或它上方注解块）里的 `@RequestMapping` 当前缀；一个都没有则返回空串。
+/// 只认类型声明上的注解：前面方法上的 `@RequestMapping(value="/first")` 不再被当成类前缀；
+/// 嵌套类型自己没有映射时继续往外层找。
 pub(crate) fn class_path_above(text: &str, line: u32) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let end = (line as usize).saturating_sub(1).min(lines.len());
-    lines[..end]
-        .iter()
-        .rev()
-        .find(|l| l.contains("RequestMapping"))
-        .and_then(|l| scan::first_quoted(l))
-        .unwrap_or_default()
+    let mut depth = 0i32;
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        depth += brace_delta(lines[i]);
+        if depth >= 0 {
+            continue;
+        }
+        if let Some(found) = declaration_mapping(&lines, i) {
+            return found;
+        }
+        // 这个块没有类级映射：跨出去继续找更外层的类型
+        depth += 1;
+    }
+    String::new()
 }
 
 /// 参数：`m` 为解析出的注解方法。

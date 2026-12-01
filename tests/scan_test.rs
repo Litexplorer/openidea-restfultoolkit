@@ -1,5 +1,6 @@
 //! `scan` 模块的集成测试：覆盖 Spring 注解识别、路径取值、行号与注释/字符串过滤。
 
+use openidea_restful_toolkit::index::RouteIndex;
 use openidea_restful_toolkit::scan::{class_base_path, scan_any, scan_file, HttpMethod};
 
 // 覆盖点 1：没有任何映射注解的普通类 → 扫描结果为空，类级路径为空串。
@@ -148,4 +149,55 @@ fn scan_any_dispatches_vue_router_files() {
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].path, "/home");
     assert!(endpoints[0].react);
+}
+
+// 覆盖点：内联 JSX 里的多字节字符（中文）按字符边界扫描，不 panic，路由照常产出。
+#[test]
+fn localized_inline_jsx_keeps_scanning() {
+    let tsx = "import {createBrowserRouter} from \"react-router-dom\";\n\nexport const router = createBrowserRouter([{path:\"/hello\", element:<h1>欢迎</h1>}]);\n";
+    let endpoints = scan_any("src/routes.tsx", tsx);
+    assert_eq!(endpoints.len(), 1, "{endpoints:?}");
+    assert_eq!(endpoints[0].path, "/hello");
+}
+
+// 覆盖点：类前缀只取所属类型声明上的 @RequestMapping，不会被上一个方法的注解带偏。
+#[test]
+fn class_prefix_ignores_earlier_method_mappings() {
+    let src = "\
+@RestController
+@RequestMapping(\"/api\")
+public class Demo {
+    @RequestMapping(value = \"/first\", method = RequestMethod.GET)
+    public String first() {
+        return \"ok\";
+    }
+
+    @GetMapping(\"/second\")
+    public String second() {
+        return \"ok\";
+    }
+}
+";
+    let index = RouteIndex::from_files(vec![("src/Demo.java".into(), src.into())]);
+    let got: Vec<(&str, &str)> = index.routes.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
+    assert_eq!(got, vec![("GET", "/api/first"), ("GET", "/api/second")]);
+}
+
+// 覆盖点：嵌套类型里没有自己的 @RequestMapping 时，外层类的类级路径仍然生效。
+#[test]
+fn nested_type_without_mapping_keeps_the_outer_prefix() {
+    let src = "\
+@RequestMapping(\"/api\")
+public class Outer {
+    public static class Inner {
+        @GetMapping(\"/inner\")
+        public String inner() {
+            return \"ok\";
+        }
+    }
+}
+";
+    let index = RouteIndex::from_files(vec![("src/Outer.java".into(), src.into())]);
+    assert_eq!(index.routes.len(), 1);
+    assert_eq!(index.routes[0].path, "/api/inner");
 }

@@ -1,7 +1,29 @@
 # Restful Toolkit
 
-Spring / JAX-RS / Kotlin / FastAPI / React route indexing for OpenIDEA. Routes come from
+Spring / JAX-RS / Kotlin / FastAPI / React / Vue route indexing for OpenIDEA. Routes come from
 plain text scanning (no PSI), so it works in the WASM sandbox.
+
+## Finding routes
+
+Press `Shift` twice to open Search Everywhere, then switch to the **Routes** tab. Typing a URL
+fragment filters the list as you type, and each tab remembers its own query.
+
+`All` mixes routes with ordinary text matches; `Routes` shows routes only.
+
+Narrow the list by source suffix: append `.ext` to the path. `/api.java` keeps Java routes,
+`/playback.ts` keeps TypeScript (`.ts`/`.tsx`), `/users.py` keeps Python, `/api.kt` keeps Kotlin.
+`ext:java` and `fw:vue` are the explicit forms.
+
+![Search Everywhere, All tab](docs/images/search-everywhere-all.png)
+![Search Everywhere, Routes tab with the `/api.java` suffix filter](docs/images/search-everywhere-routes.png)
+
+For example:
+
+- Type `/api/v1/users` in the Routes tab: the Java `GET /api/v1/users/{id}` route is listed;
+  Enter opens its controller.
+- Narrow by source: `/playback.ts` keeps TypeScript routes, `/config fw:vue` keeps Vue routes,
+  `/orders ext:java` keeps Java routes.
+- Search by folder: `RecommendPlatform` lists the routes declared under that directory.
 
 ## React routes (Vite + react-router)
 
@@ -63,7 +85,7 @@ still leaves a hit; otherwise the query is retried literally, so real dotted pat
 
 Test, dependency and build files are filtered while the index is built, and the rebuild
 message reports how many were excluded. When the project root has several first-level directories that
-produce routes, the tree (and the `Ctrl+Alt+N` picker) prefixes entries with the
+produce routes, the tree (and the Go to Route picker) prefixes entries with the
 sub-project name.
 
 ## Permissions and why
@@ -82,7 +104,7 @@ one; the plugin then degrades with a readable message instead of failing.
 ## Commands
 
 - `Restful Toolkit: Rebuild Route Index` — full rebuild (diagnostics in `<plugin dir>/diagnostics.json`)
-- `Restful Toolkit: Go to Route` — `Ctrl+Alt+N` (`Meta+Alt+N`), one-step route picker
+- `Restful Toolkit: Go to Route` — one-step route picker
 - `Restful Toolkit: Copy Full URL` / `Copy Query Param` / `Copy RequestBody JSON`
 - `Restful Toolkit: Class to JSON` / `Compressed JSON` / `Bulk Value`
 - `Restful Toolkit: Send Request` — response lands in the details pane

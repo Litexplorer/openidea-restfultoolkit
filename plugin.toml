@@ -1,7 +1,7 @@
 id = "litexplorer.restful-toolkit"
 name = "Restful Toolkit"
 version = "0.5.5"
-description = "Spring / JAX-RS / Kotlin / FastAPI / React / Vue route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints."
+description = "Spring / JAX-RS / Kotlin / FastAPI / React / Vue route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints. Find routes with a double Shift, then the Routes tab; filter by a .ext suffix (e.g. /api.java), ext: or fw:."
 authors = ["OpenIDEA contributors"]
 license = "Apache-2.0"
 change-notes = "0.5.5 — JSX routes with non-ASCII text no longer stop the index, and a Spring class prefix comes from the declaring class instead of a preceding handler."
@@ -170,11 +170,6 @@ command = "copy-many-urls"
 command = "copy-full-url"
 key = "Ctrl+Alt+U"
 mac = "Meta+Alt+U"
-
-[[contributes.keymaps]]
-command = "goto-route"
-key = "Ctrl+Alt+N"
-mac = "Meta+Alt+N"
 
 # US-E3-04: one shortcut for the aggregate copy menu (Alt+Shift+R).
 [[contributes.keymaps]]

@@ -11,6 +11,7 @@ use openidea_plugin::host;
 use openidea_plugin::host::copy_to_clipboard;
 use openidea_plugin::host::storage;
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
+use openidea_plugin::views::ViewEvent;
 use openidea_plugin::{
     Context, Error, Event, EventKind, HttpRequest, Invocation, Location, LogLevel, PickItem, Plugin, Position,
     Project, Range, StatusItem, TextEditor, register_plugin,
@@ -96,8 +97,17 @@ const CMD_PICK: &str = "restful-pick";
 /// 命令 id：设置页的「测试解析」按钮。
 const CMD_TEST_PARSE: &str = "test-parse";
 
-/// 命令 id：快捷键弹出候选条，筛选后跳到路由声明（US-E2-04 的旧插件手感）。
+/// 命令 id：打开自绘路由搜索弹窗（主入口）。
 const CMD_GOTO_ROUTE: &str = "goto-route";
+
+/// 命令 id：旧版 host::pick 候选条（兼容入口）。
+const CMD_GOTO_ROUTE_LEGACY: &str = "goto-route-legacy";
+
+/// 弹窗 id：必须与 plugin.toml 的 `[[contributes.dialogs]]` 一致。
+pub(crate) const SEARCH_DIALOG_ID: &str = "route-search";
+
+/// 弹窗一次返回的最大结果数。
+pub(crate) const SEARCH_LIMIT: usize = 200;
 
 /// 候选条一次最多喂多少条（超出只喂前 N 条并在标题注明截断）。
 pub const GOTO_LIMIT: usize = 2000;
@@ -132,6 +142,9 @@ pub struct RestfulToolkit {
     last_flush: u64,
     /// `on-startup-finished` 登记的「下次有 Invocation 时做一次签名校验」。
     verify_pending: bool,
+    /// 弹窗当前会话已检查/构建过索引的项目标记（`None` 表示尚未检查，空前缀表示无项目）；
+    /// 每次打开或关闭弹窗时清空，切项目时重新检查一次。
+    search_index_checked: Option<String>,
 }
 
 /// 最近一次请求的展示内容；文本都按 `format::TEXT_LIMIT` 截断过。
@@ -218,7 +231,11 @@ impl Plugin for RestfulToolkit {
             }
             CMD_PICK => Ok(Some(pick_command(ctx)?)),
             CMD_TEST_PARSE => Ok(Some(test_parse(ctx)?)),
-            CMD_GOTO_ROUTE => Ok(Some(self.goto_route(ctx)?)),
+            CMD_GOTO_ROUTE => {
+                self.open_route_search(ctx)?;
+                Ok(None)
+            }
+            CMD_GOTO_ROUTE_LEGACY => Ok(Some(self.goto_route(ctx)?)),
             CMD_COPY_QUERY_PARAM => Ok(Some(copy_query(ctx)?)),
             CMD_COPY_REQUEST_BODY => Ok(Some(copy_body(ctx)?)),
             CMD_CONVERT_JSON => Ok(Some(convert(ctx, Convert::Json)?)),
@@ -234,10 +251,15 @@ impl Plugin for RestfulToolkit {
             CMD_SEARCH_ROUTES => {
                 let query = arg.unwrap_or_default();
                 let root = project_root(ctx);
-                let lines = search(&load_index_for(root.as_deref()), query, 200);
-                if lines.is_empty() {
+                let result = search_routes(&load_index_for(root.as_deref()), query, SEARCH_LIMIT, ctx);
+                if result.hits.is_empty() {
                     return Err(Error::Failed(format!("没有匹配「{query}」的路由，请先重建索引")));
                 }
+                let lines: Vec<String> = result
+                    .hits
+                    .iter()
+                    .map(|hit| format!("[{}] {} {}  ← {}:{}", hit.tag, hit.method, hit.path, hit.file, hit.line))
+                    .collect();
                 Ok(Some(lines.join("\n")))
             }
             _ => Err(Error::NotFound(format!("command {id}"))),
@@ -247,86 +269,207 @@ impl Plugin for RestfulToolkit {
 
 register_plugin!(RestfulToolkit, views, endpoints, details, search);
 
+/// 弹窗消息协议请求：查询或跳转（均带序号 seq）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SearchRequest {
+    Query { seq: u64, query: String },
+    Jump { seq: u64, key: String },
+}
+
+/// 弹窗协议解析错误：带上是哪类请求与它的序号，便于前端按请求类型显示；
+/// 非法 JSON 拿不到序号时 `seq` 为 0，前端也必须展示而不是静默丢弃。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SearchRequestError {
+    pub seq: u64,
+    pub request: &'static str,
+    pub message: String,
+}
+
+/// 参数：`text` 为页面发来的 JSON 文本。
+/// 核心流程：解析 `type`/`seq` 并校验必备字段；未知类型或缺失字段返回带请求类型/序号的
+/// 本地化错误，非法 JSON 序号记为 0。
+pub(crate) fn parse_search_request(text: &str) -> Result<SearchRequest, SearchRequestError> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| SearchRequestError {
+        seq: 0,
+        request: "unknown",
+        message: tr_fmt("Invalid message JSON: {}", &[&error.to_string()]),
+    })?;
+    let seq = value.get("seq").and_then(|value| value.as_u64());
+    let kind = value.get("type").and_then(|value| value.as_str()).ok_or_else(|| SearchRequestError {
+        seq: seq.unwrap_or(0),
+        request: "unknown",
+        message: tr("Missing message type"),
+    })?;
+    match kind {
+        "query" => {
+            let seq = seq.ok_or_else(|| SearchRequestError {
+                seq: 0,
+                request: "query",
+                message: tr("Missing or invalid message seq"),
+            })?;
+            let query = value.get("query").and_then(|value| value.as_str()).unwrap_or_default();
+            Ok(SearchRequest::Query { seq, query: query.to_string() })
+        }
+        "jump" => {
+            let seq = seq.ok_or_else(|| SearchRequestError {
+                seq: 0,
+                request: "jump",
+                message: tr("Missing or invalid message seq"),
+            })?;
+            let key = value
+                .get("key")
+                .and_then(|value| value.as_str())
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| SearchRequestError {
+                    seq,
+                    request: "jump",
+                    message: tr("Missing jump key"),
+                })?;
+            Ok(SearchRequest::Jump { seq, key: key.to_string() })
+        }
+        other => Err(SearchRequestError {
+            seq: seq.unwrap_or(0),
+            request: "unknown",
+            message: tr_fmt("Unknown message type: {}", &[&other]),
+        }),
+    }
+}
+
 impl SearchProvider for RestfulToolkit {
     /// 参数：`_category` 为分类 id（本插件只有 routes），`query` 为 URL 片段（可带 `*`），
-    /// `limit` 为条数上限，`_ctx` 未用（只读内存/缓存索引）。
-    /// 核心流程：完整 URL 先剥成路径 → 通配或子串匹配（大小写不敏感）→ 按路径排序 →
-    /// 生成可直接跳到声明行的 `Location` 结果，首条超限时置 `has_more`。
+    /// `limit` 为条数上限，`ctx` 用于剥离 context-path 与校验跳转目标。
+    /// 核心流程：交给统一搜索内核 → 转成宿主的 `Location` 结果，首条超限时置 `has_more`。
     fn search(&mut self, _category: &str, query: &str, limit: u32, ctx: &Invocation) -> Result<SearchPage, Error> {
-        let mut needle = path_part(query);
-        // 贴进来的完整 URL 常带本项目的 context-path，先剥掉再按路由路径匹配。
-        let context = context_path(ctx);
-        if !context.is_empty() {
-            if let Some(rest) = needle.strip_prefix(&context) {
-                needle = rest.to_string();
-            }
-        }
         let limit = limit.clamp(1, 200) as usize;
         let index = load_index_for(project_root(ctx).as_deref());
-        let raw = needle.clone();
-        let (needle, filter, explicit) = parse_search_query(&needle);
-        let collect = |needle: &str, filter: Option<RouteFilter>| -> Vec<index::Route> {
-            index
-                .routes
-                .iter()
-                .filter(|route| search_hit(route, needle))
-                .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
-                .cloned()
-                .collect()
-        };
-        let mut hits = collect(&needle, filter);
-        // 语法糖的兜底：`.ts` 过滤后一条都没有，就按原样的带点路径再搜一次。
-        if hits.is_empty() && filter.is_some() && !explicit {
-            hits = collect(&raw, None);
-        }
-        if needle.is_empty() && filter.is_none() {
-            // 空查询只给前若干条建议：按模块名分组，模块内再按路径与方法。
-            hits.sort_by(|a, b| {
-                tree::module_of(&a.file)
-                    .cmp(&tree::module_of(&b.file))
-                    .then_with(|| a.path.cmp(&b.path))
-                    .then_with(|| a.method.cmp(&b.method))
-            });
-        } else {
-            hits.sort_by(|a, b| {
-                a.path
-                    .cmp(&b.path)
-                    .then_with(|| route_file(a).cmp(route_file(b)))
-                    .then_with(|| a.method.cmp(&b.method))
-                    .then_with(|| a.handler.cmp(&b.handler))
-            });
-        }
-        let has_more = hits.len() > limit;
-        let items = hits
+        let result = search_routes(&index, query, limit, ctx);
+        let items = result
+            .hits
             .into_iter()
-            .take(limit)
-            .map(|route| {
-                // 失效的组件目标会让宿主整页校验失败（表现为「没有候选」），退回声明位置。
-                let jump_alive = route.jump.as_ref().is_some_and(|jump| {
-                    ctx.project().is_some_and(|project| project.exists(&jump.file).unwrap_or(false))
-                });
-                let (file, line1) = match (&route.jump, jump_alive) {
-                    (Some(jump), true) => (jump.file.clone(), jump.line),
-                    _ => (route.file.clone(), route.line),
-                };
-                let line = line1.saturating_sub(1);
-                let description = match (&route.jump, jump_alive) {
-                    (Some(jump), true) => jump.file.clone(),
-                    _ => format!("{}:{}", route.file, route.line),
-                };
+            .map(|hit| {
+                let line = hit.line.saturating_sub(1);
                 SearchItem {
-                    id: tree::route_key(&route),
-                    title: format!("[{}] {} {}", route_tag(&route), route.method, route.path),
-                    description: Some(description),
+                    id: hit.key,
+                    title: format!("[{}] {} {}", hit.tag, hit.method, hit.path),
+                    description: Some(hit.description),
                     target: SearchTarget::Location(Location {
-                        path: file,
+                        path: hit.file,
                         range: Range::new(Position::new(line, 0), Position::new(line, 0)),
                     }),
                 }
             })
             .collect();
-        Ok(SearchPage { items, has_more })
+        Ok(SearchPage { items, has_more: result.has_more })
     }
+}
+
+/// 统一搜索命中：结构化字段供 Search Everywhere、命令与弹窗共用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteHit {
+    pub key: String,
+    pub tag: String,
+    pub method: String,
+    pub path: String,
+    pub handler: String,
+    /// 跳转目标文件（有效 jump 优先，否则声明文件）。
+    pub file: String,
+    /// 跳转目标行（1 基）。
+    pub line: u32,
+    /// 兼容既有 Search Everywhere 的展示描述。
+    pub description: String,
+}
+
+/// 统一搜索结果：结构化命中列表、过滤后总数与是否被 limit 截断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteSearchResult {
+    pub hits: Vec<RouteHit>,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+/// 参数：`route` 为一条路由，`ctx` 为调用上下文。
+/// 核心流程：优先使用仍然存在的 `jump` 目标，否则退回声明位置；返回（文件，1 基行，描述）。
+pub(crate) fn route_target(route: &index::Route, ctx: &Invocation) -> (String, u32, String) {
+    let jump_alive = route
+        .jump
+        .as_ref()
+        .is_some_and(|jump| ctx.project().is_some_and(|project| project.exists(&jump.file).unwrap_or(false)));
+    match (&route.jump, jump_alive) {
+        (Some(jump), true) => (jump.file.clone(), jump.line, jump.file.clone()),
+        _ => (route.file.clone(), route.line, format!("{}:{}", route.file, route.line)),
+    }
+}
+
+/// 参数：`index` 为路由索引，`query` 为查询原文，`limit` 为最大命中数，`ctx` 为调用上下文。
+/// 核心流程：剥离完整 URL / context-path → 解析 ext/fw 过滤 → 匹配路径/文件/模块/方法/handler →
+/// 过滤后为空且是隐式后缀时按原样重试 → 空查询按模块分组、其余按路径稳定排序 →
+/// 截到 `limit` 并返回结构化命中与 `has_more`。
+pub(crate) fn search_routes(
+    index: &index::RouteIndex,
+    query: &str,
+    limit: usize,
+    ctx: &Invocation,
+) -> RouteSearchResult {
+    let mut needle = path_part(query.trim());
+    let context = context_path(ctx);
+    if !context.is_empty() {
+        if let Some(rest) = needle.strip_prefix(&context) {
+            needle = rest.to_string();
+        }
+    }
+    let raw = needle.clone();
+    let (needle, filter, explicit) = parse_search_query(&needle);
+    let collect = |needle: &str, filter: Option<RouteFilter>| -> Vec<index::Route> {
+        index
+            .routes
+            .iter()
+            .filter(|route| search_hit(route, needle))
+            .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
+            .cloned()
+            .collect()
+    };
+    let mut hits = collect(&needle, filter);
+    if hits.is_empty() && filter.is_some() && !explicit {
+        hits = collect(&raw, None);
+    }
+    if needle.is_empty() && filter.is_none() {
+        hits.sort_by(|a, b| {
+            tree::module_of(&a.file)
+                .cmp(&tree::module_of(&b.file))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.method.cmp(&b.method))
+                .then_with(|| route_file(a).cmp(route_file(b)))
+                .then_with(|| a.handler.cmp(&b.handler))
+        });
+    } else {
+        hits.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| route_file(a).cmp(route_file(b)))
+                .then_with(|| a.method.cmp(&b.method))
+                .then_with(|| a.handler.cmp(&b.handler))
+        });
+    }
+    let total = hits.len();
+    let has_more = total > limit;
+    let hits = hits
+        .into_iter()
+        .take(limit)
+        .map(|route| {
+            let (file, line, description) = route_target(&route, ctx);
+            RouteHit {
+                key: tree::route_key(&route),
+                tag: route_tag(&route),
+                method: route.method,
+                path: route.path,
+                handler: route.handler,
+                file,
+                line,
+                description,
+            }
+        })
+        .collect();
+    RouteSearchResult { hits, total, has_more }
 }
 
 /// 参数：`ctx` 为调用上下文。
@@ -374,10 +517,13 @@ fn matches_query(path: &str, needle: &str) -> bool {
 /// 参数：`route` 为一条路由，`needle` 为搜索词。
 /// 核心流程：路径、声明文件、跳转目标文件与模块名都参与匹配，便于按目录名找路由。
 pub(crate) fn search_hit(route: &index::Route, needle: &str) -> bool {
+    let lower = needle.to_lowercase();
     matches_query(&route.path, needle)
         || matches_query(&route.file, needle)
         || matches_query(route_file(route), needle)
         || matches_query(&tree::module_of(&route.file), needle)
+        || (!lower.is_empty()
+            && (route.method.to_lowercase().contains(&lower) || route.handler.to_lowercase().contains(&lower)))
 }
 
 fn literal_prefix(path: &str) -> &str {
@@ -585,19 +731,185 @@ impl RestfulToolkit {
         let Some(route) = index.routes.iter().find(|route| tree::route_key(route) == key) else {
             return Err(Error::Failed(tr("No routes match the filter")));
         };
-        let (file, line) = jump_location(route);
-        if line == 0 {
-            return Err(Error::Failed(tr("Old index (no line numbers): rebuild the index")));
-        }
-        let line = line.saturating_sub(1);
-        host::open_location(file, line, 0).map_err(denied_hint)?;
+        let (file, line) = self.jump_to_route(ctx, route)?;
         Ok(format!("{file}:{line}"))
     }
 
     /// 参数：`ctx` 为调用上下文。
+    /// 核心流程：清理上一次弹窗会话标记并检查/构建一次索引，再打开 `route-search` 弹窗。
+    fn open_route_search(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.search_index_checked = None;
+        self.ensure_search_index(ctx);
+        host::reveal_view(SEARCH_DIALOG_ID).map_err(denied_hint)
+    }
+
+    /// 参数：`ctx` 为调用上下文，`route` 为目标路由。
+    /// 核心流程：复用 `route_target`（内部走 `jump_location` 语义并校验 jump 目标存在）→
+    /// 0 基行后 `host::open_location`；返回（文件，0 基行）。
+    fn jump_to_route(&self, ctx: &Invocation, route: &index::Route) -> Result<(String, u32), Error> {
+        let (file, line, _) = route_target(route, ctx);
+        if line == 0 {
+            return Err(Error::Failed(tr("Old index (no line numbers): rebuild the index")));
+        }
+        if let Some(project) = ctx.project() {
+            match project.exists(&file) {
+                Ok(true) => {}
+                Ok(false) | Err(Error::Invalid(_)) => {
+                    return Err(Error::Failed(tr("Route location is stale: rebuild the index")));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        let line = line.saturating_sub(1);
+        host::open_location(&file, line, 0).map_err(denied_hint)?;
+        Ok((file, line))
+    }
+
+    /// 参数：`event` 为弹窗视图事件，`ctx` 为调用上下文。
+    /// 核心流程：`closed` 清理会话状态；`Message` 解析 JSON 协议→查询走统一搜索内核、
+    /// 跳转复用 `jump_to_route`→`host::post_view_message` 回发结果；非法消息回错误帧。
+    pub(crate) fn handle_search_event(&mut self, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if event.closed() {
+            self.search_index_checked = None;
+            return Ok(());
+        }
+        let ViewEvent::Message(text) = event else { return Ok(()) };
+        let response = match parse_search_request(&text) {
+            Ok(request) => {
+                self.ensure_search_index(ctx);
+                match request {
+                    SearchRequest::Query { seq, query } => self.search_response(seq, &query, ctx),
+                    SearchRequest::Jump { seq, key } => self.jump_response(seq, &key, ctx),
+                }
+            }
+            Err(error) => serde_json::json!({
+                "type": "error",
+                "seq": error.seq,
+                "request": error.request,
+                "message": error.message,
+            }),
+        };
+        host::post_view_message(SEARCH_DIALOG_ID, &response.to_string())
+    }
+
+    /// 参数：`seq` 为查询序号，`query` 为查询词，`ctx` 为调用上下文。
+    /// 核心流程：弹窗会话内只检查/构建一次索引，查询优先读会话内索引，
+    /// 再调用 `search_routes` 组装 results 帧（含 indexState/notice/labels）。
+    fn search_response(&mut self, seq: u64, query: &str, ctx: &Invocation) -> serde_json::Value {
+        let index = self.effective_index(ctx);
+        let (index_state, mut notice) = if index.routes.is_empty() {
+            if self.is_building() {
+                ("building", Some(tr("Restful Routes: building the index…")))
+            } else {
+                ("empty", Some(tr("Index is empty: run Rebuild Route Index first")))
+            }
+        } else {
+            ("ready", None)
+        };
+        let result = if index.routes.is_empty() {
+            RouteSearchResult { hits: Vec::new(), total: 0, has_more: false }
+        } else {
+            search_routes(&index, query, SEARCH_LIMIT, ctx)
+        };
+        if index_state == "ready" && result.has_more {
+            notice = Some(tr_fmt(
+                "Showing first {} of {} routes; refine the query",
+                &[&SEARCH_LIMIT.to_string(), &result.total.to_string()],
+            ));
+        }
+        let items: Vec<serde_json::Value> = result
+            .hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "key": hit.key,
+                    "tag": hit.tag,
+                    "method": hit.method,
+                    "path": hit.path,
+                    "handler": hit.handler,
+                    "file": hit.file,
+                    "line": hit.line,
+                    "location": format!("{}:{}", hit.file, hit.line),
+                    "description": hit.description,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "type": "results",
+            "seq": seq,
+            "query": query,
+            "items": items,
+            "total": result.total,
+            "hasMore": result.has_more,
+            "limit": SEARCH_LIMIT,
+            "indexState": index_state,
+            "notice": notice,
+            "labels": {
+                "title": tr("Route Search"),
+                "placeholder": tr("Search routes…"),
+                "queryLabel": tr("Search routes"),
+                "resultsLabel": tr("Routes"),
+                "idle": tr("Type to search routes, or pick one below"),
+                "noResults": tr("No routes match the query"),
+                "jumpFailed": tr("Cannot open the route location"),
+            },
+        })
+    }
+
+    /// 参数：`seq` 为请求序号，`key` 为路由 key，`ctx` 为调用上下文。
+    /// 核心流程：按 key 在当前索引里找回路由→`jump_to_route`→回发 ok/error 的 jump-result 帧。
+    fn jump_response(&self, seq: u64, key: &str, ctx: &Invocation) -> serde_json::Value {
+        let index = self.effective_index(ctx);
+        let Some(route) = index.routes.iter().find(|route| tree::route_key(route) == key) else {
+            let message = if index.routes.is_empty() {
+                tr("Index is empty: run Rebuild Route Index first")
+            } else {
+                tr("Route not found in the index: rebuild the index")
+            };
+            return serde_json::json!({"type": "jump-result", "seq": seq, "ok": false, "error": message});
+        };
+        match self.jump_to_route(ctx, route) {
+            Ok((file, line)) => {
+                serde_json::json!({"type": "jump-result", "seq": seq, "ok": true, "location": format!("{file}:{line}")})
+            }
+            Err(error) => serde_json::json!({"type": "jump-result", "seq": seq, "ok": false, "error": error.to_string()}),
+        }
+    }
+
+    /// 参数：`ctx` 为调用上下文。
+    /// 核心流程：弹窗会话级只检查/构建一次——同一项目标记直接跳过，切项目才重新检查。
+    fn ensure_search_index(&mut self, ctx: &Invocation) {
+        let marker = project_root(ctx).unwrap_or_default();
+        if self.search_index_checked.as_deref() == Some(marker.as_str()) {
+            return;
+        }
+        self.search_index_checked = None;
+        if self.ensure_index(ctx) {
+            self.search_index_checked = Some(marker);
+        }
+    }
+
+    /// 参数：`ctx` 为调用上下文。
+    /// 核心流程：优先读当前项目的会话内索引（storage 被拒时也有一份），否则读落盘索引。
+    fn effective_index(&self, ctx: &Invocation) -> index::RouteIndex {
+        let root = project_root(ctx);
+        if let Some((cached_root, index)) = &self.session_index {
+            let same_root = match root.as_deref() {
+                Some(root) => cached_root == root,
+                None => cached_root.is_empty(),
+            };
+            if same_root {
+                return index.clone();
+            }
+        }
+        load_index_for(root.as_deref())
+    }
+
+    /// 参数：`ctx` 为调用上下文。
     /// 核心流程：视图/命令在索引为空时懒建一次（走 `refresh_index`，带 task 与进度）；
-    /// 已有索引或已有任务在跑时直接跳过，保证大项目不会在 5 s 预算里裸扫。
-    pub(crate) fn ensure_index(&mut self, ctx: &Invocation) {
+    /// 已有索引或已有任务在跑时直接跳过，保证大项目不会在 5 s 预算里裸扫；
+    /// storage 被拒时把构建结果留在会话内索引里。
+    pub(crate) fn ensure_index(&mut self, ctx: &Invocation) -> bool {
         let (_diag, _started) = begin_diagnostics("view", ctx);
         if self.verify_pending {
             self.verify_pending = false;
@@ -605,14 +917,21 @@ impl RestfulToolkit {
         }
         let root = project_root(ctx);
         let pending = storage::get(&scoped_key(PENDING_KEY, root.as_deref())).ok().flatten().is_some();
-        if (!load_index_for(root.as_deref()).routes.is_empty() && !pending) || self.is_building() {
-            return;
+        if !self.effective_index(ctx).routes.is_empty() && !pending {
+            return true;
         }
-        if !self.begin_build() {
-            return;
+        if self.is_building() || !self.begin_build() {
+            return false;
         }
-        let _ = refresh_index(ctx, "view");
+        let succeeded = match refresh_index(ctx, "view") {
+            Ok((index, _, persisted)) => {
+                self.session_index = (!persisted).then_some((root.unwrap_or_default(), index));
+                true
+            }
+            Err(_) => false,
+        };
         self.end_build();
+        succeeded
     }
 
     /// 参数：`ctx` 为调用上下文。
@@ -679,7 +998,7 @@ impl RestfulToolkit {
         }
         let root = project_root(ctx);
         let graph = load_prefix_graph(root.as_deref());
-        let mut index = load_index_for(root.as_deref());
+        let mut index = self.effective_index(ctx);
         let mut signatures = load_signatures_for(root.as_deref());
         let mut touched = false;
         if let Some(project) = ctx.project() {
@@ -715,9 +1034,12 @@ impl RestfulToolkit {
             return;
         }
         diag.files_to_parse = created.iter().chain(modified.iter()).filter(|path| is_source(path)).count();
-        diag.storage_written = save_signatures_for(root.as_deref(), &signatures).unwrap_or(false)
-            && save_index_for(root.as_deref(), &index).is_ok();
         diag.routes = index.routes.len();
+        let persisted = save_signatures_for(root.as_deref(), &signatures).unwrap_or(false)
+            && save_index_for(root.as_deref(), &index).is_ok();
+        diag.storage_written = persisted;
+        self.session_index = if persisted { None } else { Some((root.unwrap_or_default(), index)) };
+        self.search_index_checked = None;
         finish_diagnostics(diag, started);
         host::refresh_view(view::VIEW_ID);
     }
@@ -877,48 +1199,6 @@ pub(crate) fn jump_location(route: &index::Route) -> (&str, u32) {
         Some(jump) => (jump.file.as_str(), jump.line),
         None => (route.file.as_str(), route.line),
     }
-}
-
-/// 参数：`index` 为路由索引，`query` 为 URL 片段（空串给默认建议），`limit` 为条数上限。
-/// 核心流程：大小写不敏感地匹配路径/方法/处理方法名 → 按路径与方法排序 →
-/// 取前 `limit` 条，每条格式化成「方法 路径 ← 文件:行」，供命令直接展示。
-pub(crate) fn search(index: &index::RouteIndex, query: &str, limit: usize) -> Vec<String> {
-    let raw = query.trim();
-    let (needle, filter, explicit) = parse_search_query(raw);
-    let text_hit = |route: &index::Route, needle: &str| -> bool {
-        let needle = needle.to_lowercase();
-        needle.is_empty()
-            || route.path.to_lowercase().contains(&needle)
-            || route.method.to_lowercase().contains(&needle)
-            || route.handler.to_lowercase().contains(&needle)
-            || route.file.to_lowercase().contains(&needle)
-            || route_file(route).to_lowercase().contains(&needle)
-    };
-    let collect = |needle: &str, filter: Option<RouteFilter>| -> Vec<&index::Route> {
-        index
-            .routes
-            .iter()
-            .filter(|route| text_hit(route, needle))
-            .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
-            .collect()
-    };
-    let mut hits = collect(&needle, filter);
-    if hits.is_empty() && filter.is_some() && !explicit {
-        hits = collect(raw, None);
-    }
-    hits.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| route_file(a).cmp(route_file(b)))
-            .then_with(|| a.method.cmp(&b.method))
-    });
-    hits.into_iter()
-        .take(limit)
-        .map(|route| {
-            let (file, line) = jump_location(route);
-            format!("[{}] {} {}  ← {file}:{line}", route_tag(route), route.method, route.path)
-        })
-        .collect()
 }
 
 impl RestfulToolkit {
@@ -2408,9 +2688,48 @@ public class UserController {
             ],
         );
         let index = load_index_for(Some(&root_of(&host)));
-        let lines = crate::search(&index, "/playback.ts", 10);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("[tsx] "), "{lines:?}");
+        let result = search_routes(&index, "/playback.ts", 10, &host.invocation());
+        assert_eq!(result.hits.len(), 1);
+        assert!(format!("[{}] {} {}", result.hits[0].tag, result.hits[0].method, result.hits[0].path).starts_with("[tsx] "));
+    }
+
+    #[test]
+    fn unified_kernel_covers_provider_and_command_differences() {
+        let host = MockHost::install();
+        store_routes(
+            &host,
+            vec![
+                route_of("/api/users", "/project/RecommendPlatform/UserController.java", "spring"),
+                route_of("/api/orders", "/project/RecommendPlatform/OrderController.java", "spring"),
+            ],
+        );
+        let mut index = load_index_for(Some(&root_of(&host)));
+        index.routes[0].method = "POST".into();
+        index.routes[0].handler = "createUser".into();
+        store_routes(&host, index.routes.clone());
+        let mut plugin = RestfulToolkit::default();
+        // SearchProvider 与 search-routes 命令都能按 handler/方法/模块命中，且共用 has_more。
+        let page = plugin.search("routes", "createUser", 10, &host.invocation()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "[java] POST /api/users");
+        let found = RestfulToolkit::default()
+            .run_command(CMD_SEARCH_ROUTES, &host.invocation(), Some("createUser"))
+            .unwrap()
+            .unwrap();
+        assert!(found.contains("POST /api/users"), "{found}");
+        assert_eq!(plugin.search("routes", "RecommendPlatform", 10, &host.invocation()).unwrap().items.len(), 2);
+        let limited = plugin.search("routes", "", 1, &host.invocation()).unwrap();
+        assert_eq!(limited.items.len(), 1);
+        assert!(limited.has_more);
+        let fallback = RestfulToolkit::default()
+            .run_command(CMD_SEARCH_ROUTES, &host.invocation(), Some("/api/users.ts"))
+            .unwrap()
+            .unwrap();
+        assert!(fallback.contains("/api/users"), "后缀过滤无结果时回退原样搜索：{fallback}");
+        let missing = RestfulToolkit::default()
+            .run_command(CMD_SEARCH_ROUTES, &host.invocation(), Some("no-such-route"))
+            .unwrap_err();
+        assert!(missing.to_string().contains("没有匹配"), "{missing}");
     }
 
     #[test]
@@ -2775,6 +3094,8 @@ public class OrderController {
         RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
         host.add_file("src/UserController.java", &CONTROLLER.replace("/v1/users/{id}", "/v1/members"));
         let event = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
             created: Vec::new(),
             modified: vec!["/project/src/UserController.java".into()],
             removed: Vec::new(),
@@ -2787,6 +3108,8 @@ public class OrderController {
         assert!(paths.contains(&"/api/v1/others".to_string()), "其他文件不受影响：{paths:?}");
 
         let removed = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
             created: Vec::new(),
             modified: Vec::new(),
             removed: vec!["/project/src/B.java".into()],
@@ -3158,7 +3481,7 @@ export function App() {
         RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
         let route = current_index(&host).routes.into_iter().find(|route| route.path == "/admin/users").unwrap();
         host.answer_next_prompt(Some(&[tree::route_key(&route).as_str()]));
-        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap();
         assert_eq!(host.opened_locations(), vec![("/project/src/pages/App.tsx".to_string(), 6, 0)], "第 7 行 → 0 基 6");
     }
 
@@ -3169,6 +3492,8 @@ export function App() {
         RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
         host.add_file("/project/src/pages/App.tsx", &REACT_APP.replace("\"users\"", "\"members\""));
         let event = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
             created: Vec::new(),
             modified: vec!["/project/src/pages/App.tsx".into()],
             removed: Vec::new(),
@@ -3227,7 +3552,7 @@ export default [
         let jump = route.jump.as_ref().expect("v7 路由要记模块目标");
         assert_eq!(jump.file, "/project/app/routes/clipped/index.tsx");
         host.answer_next_prompt(Some(&[tree::route_key(&route).as_str()]));
-        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap();
         assert_eq!(
             host.opened_locations(),
             vec![("/project/app/routes/clipped/index.tsx".to_string(), 0, 0)],
@@ -3267,7 +3592,7 @@ export default [
         );
 
         host.answer_next_prompt(Some(&[tree::route_key(&route).as_str()]));
-        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap();
         assert_eq!(host.opened_locations(), vec![("/project/src/views/Home.vue".to_string(), 0, 0)]);
     }
 
@@ -3415,6 +3740,8 @@ export default [
         RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
         host.add_file("src/UserController.java", &CONTROLLER.replace("/v1/users/{id}", "/v1/members"));
         let changed = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
             created: Vec::new(),
             modified: vec!["/project/src/UserController.java".into()],
             removed: Vec::new(),
@@ -3437,6 +3764,8 @@ export default [
         plugin.building.store(true, Ordering::SeqCst);
         plugin.last_flush = 0;
         let changed = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
             created: Vec::new(),
             modified: vec!["/project/src/UserController.java".into()],
             removed: Vec::new(),
@@ -3460,7 +3789,7 @@ export default [
     #[test]
     fn goto_route_reports_an_empty_index() {
         let host = MockHost::install();
-        let err = RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap_err();
+        let err = RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap_err();
         assert!(err.to_string().contains("Rebuild Route Index"), "{err}");
     }
 
@@ -3472,7 +3801,7 @@ export default [
         let route = current_index(&host).routes[0].clone();
         // 只回答一次（选中的 key）：不再有输入框那一层。
         host.answer_next_prompt(Some(&[tree::route_key(&route).as_str()]));
-        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap();
         assert_eq!(host.opened_locations(), vec![("/project/src/UserController.java".to_string(), 5, 0)],
             "注解行 6 → 0 基 5");
     }
@@ -3483,7 +3812,7 @@ export default [
         host.add_file("src/UserController.java", CONTROLLER);
         RestfulToolkit::default().run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
         host.answer_next_prompt(Some(&["r|/nope.java|1|GET|/nope"]));
-        let err = RestfulToolkit::default().run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap_err();
+        let err = RestfulToolkit::default().run_command(CMD_GOTO_ROUTE_LEGACY, &host.invocation(), None).unwrap_err();
         assert!(!err.to_string().is_empty(), "候选外的 key 要报错：{err}");
         assert!(host.opened_locations().is_empty());
     }
@@ -3550,6 +3879,379 @@ export default [
         assert!(manifest.contains("key = \"Alt+Shift+R\""), "聚合命令要绑 Alt+Shift+R");
         assert!(manifest.contains("[[contributes.settings.pages.actions]]"));
         assert!(manifest.contains("command = \"test-parse\""));
+    }
+
+    #[test]
+    fn manifest_declares_the_route_search_popup_and_compat_command() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(manifest.contains("engines.openidea = \"^1.21\""), "popup 需要 API 1.21");
+        assert!(manifest.contains("[[contributes.dialogs]]"));
+        assert!(manifest.contains("id = \"route-search\""));
+        assert!(manifest.contains("web = \"web/search.html\""));
+        assert!(manifest.contains("popup = true"));
+        assert!(manifest.contains("width = 560") && manifest.contains("height = 420"));
+        assert!(manifest.contains("id = \"goto-route-legacy\""));
+        let page = include_str!("../web/search.html");
+        assert!(page.contains("autofocus"));
+        assert!(page.contains("openidea.postMessage"));
+        assert!(page.contains("openidea.onMessage"));
+        assert!(page.contains("dialog.close"));
+        assert!(page.contains("seq"));
+    }
+
+    #[test]
+    fn goto_route_shortcut_and_search_popup_focus_escape_contract() {
+        let manifest = include_str!("../plugin.toml");
+        let keymap = "[[contributes.keymaps]]\ncommand = \"goto-route\"\nkey = \"Ctrl+Alt+Backslash\"\nmac = \"Meta+Alt+Backslash\"";
+        assert!(
+            manifest.contains(keymap),
+            "goto-route 要绑 Ctrl+Alt+\\（keymap 键名用事件码 Backslash）"
+        );
+        assert!(manifest.contains("key = \"Ctrl+Alt+U\""), "已有快捷键不能被覆盖");
+        assert!(manifest.contains("key = \"Alt+Shift+R\""), "已有快捷键不能被覆盖");
+        assert!(manifest.contains("key = \"Ctrl+Alt+R\""), "已有快捷键不能被覆盖");
+
+        let page = include_str!("../web/search.html");
+        assert!(
+            page.contains("<input id=\"query\" type=\"text\" autofocus"),
+            "搜索框要保留 autofocus 属性，供宿主桥接在无焦点时聚焦"
+        );
+        assert!(
+            page.contains("window.openidea && window.openidea.dialog")
+                && page.contains("typeof dialog.close !== \"function\""),
+            "关闭弹窗要判断 window.openidea.dialog.close 是否存在"
+        );
+        assert!(
+            page.contains("} else if (event.key === \"Escape\") {") && page.contains("closeDialog();"),
+            "Esc 直接调用 dialog.close 关闭弹窗，不再先清空查询"
+        );
+        assert!(
+            !page.contains("if (input.value !== \"\")")
+                && !page.contains("let the bridge forward Escape"),
+            "Esc 不应保留先清空查询而不关闭的分支"
+        );
+        assert!(
+            page.contains("event.isComposing || event.key !== \"Escape\" || event.defaultPrevented")
+                && page.contains("event.preventDefault();"),
+            "Esc 在非 IME 且未被处理时阻止默认行为并关闭弹窗"
+        );
+        assert!(
+            page.contains("input.focus({ preventScroll: true })")
+                && page.contains("document.activeElement")
+                && page.contains("DOMContentLoaded")
+                && page.contains("window.addEventListener(\"load\", scheduleInitialFocus)")
+                && page.contains("window.addEventListener(\"keydown\", onAnyKeyCapture, true)")
+                && page.contains("window.addEventListener(\"pointerdown\", onAnyPointerCapture, true)")
+                && page.contains("window.addEventListener(\"focus\", focusInput)"),
+            "沙箱下要有安装/加载重试与 keydown/pointerdown 捕获阶段的兜底聚焦"
+        );
+        assert!(
+            page.contains("event.key === \"Tab\"")
+                && page.contains("event.preventDefault();")
+                && page.contains("focusInput();"),
+            "Tab 要能直接把焦点放到搜索框"
+        );
+    }
+
+    fn search_dialog_events(host: &MockHost, plugin: &mut RestfulToolkit, text: &str) -> serde_json::Value {
+        plugin.handle(SEARCH_DIALOG_ID, ViewEvent::Message(text.to_string()), &host.invocation()).unwrap();
+        let message = host.view_messages().last().cloned().expect("应回发消息");
+        assert_eq!(message.0, SEARCH_DIALOG_ID);
+        serde_json::from_str(&message.1).unwrap()
+    }
+
+    #[test]
+    fn goto_route_opens_the_search_popup() {
+        let host = MockHost::install();
+        host.add_file("src/UserController.java", CONTROLLER);
+        let mut plugin = RestfulToolkit::default();
+        let message = plugin.run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        assert!(message.is_none(), "打开弹窗不需要返回消息: {message:?}");
+        assert_eq!(host.revealed_views(), vec![SEARCH_DIALOG_ID.to_string()]);
+        assert!(host.opened_locations().is_empty());
+    }
+
+    #[test]
+    fn search_dialog_query_uses_the_kernel_and_returns_structured_results() {
+        let host = MockHost::install();
+        host.add_file("/project/src/UserController.java", CONTROLLER);
+        store_routes(
+            &host,
+            vec![
+                route_of("/api/users/{id}", "/project/src/UserController.java", "spring"),
+                route_of("/api/orders", "/project/src/OrderController.java", "spring"),
+            ],
+        );
+        let mut plugin = RestfulToolkit::default();
+        let value = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 7, "query": "users"}).to_string(),
+        );
+        assert_eq!(value["type"], "results");
+        assert_eq!(value["seq"], 7);
+        assert_eq!(value["indexState"], "ready");
+        assert_eq!(value["items"].as_array().map(Vec::len), Some(1));
+        let item = &value["items"][0];
+        assert_eq!(item["method"], "ANY");
+        assert_eq!(item["path"], "/api/users/{id}");
+        assert_eq!(item["handler"], "h");
+        assert!(item["location"].as_str().unwrap().contains("/project/src/UserController.java:3"));
+        assert!(item["description"].as_str().is_some());
+        assert!(item["key"].as_str().is_some());
+        assert_eq!(value["labels"]["title"], tr("Route Search"));
+        assert_eq!(value["labels"]["queryLabel"], tr("Search routes"));
+        assert_eq!(value["labels"]["resultsLabel"], tr("Routes"));
+
+        let by_method = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 8, "query": "any"}).to_string(),
+        );
+        assert_eq!(by_method["items"].as_array().map(Vec::len), Some(2));
+        let empty = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 9, "query": ""}).to_string(),
+        );
+        assert_eq!(empty["items"].as_array().map(Vec::len), Some(2));
+        let index = load_index_for(Some(&root_of(&host)));
+        let limited = search_routes(&index, "", 1, &host.invocation());
+        assert!(limited.has_more);
+        assert_eq!(limited.total, 2);
+        assert_eq!(limited.hits.len(), 1);
+    }
+
+    #[test]
+    fn search_dialog_jump_opens_the_route_and_closed_clears_state() {
+        let host = MockHost::install();
+        host.add_file("/project/src/UserController.java", CONTROLLER);
+        store_routes(&host, vec![route_of("/api/users", "/project/src/UserController.java", "spring")]);
+        let mut plugin = RestfulToolkit::default();
+        plugin.search_index_checked = Some(String::new());
+        let key = tree::route_key(&load_index_for(Some(&root_of(&host))).routes[0]);
+        let value = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "jump", "seq": 11, "key": key}).to_string(),
+        );
+        assert_eq!(value["type"], "jump-result");
+        assert_eq!(value["seq"], 11);
+        assert_eq!(value["ok"], true);
+        assert_eq!(host.opened_locations(), vec![("/project/src/UserController.java".to_string(), 2, 0)]);
+        plugin
+            .handle(
+                SEARCH_DIALOG_ID,
+                ViewEvent::Other { kind: "closed".into(), data: "{}".into() },
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(plugin.search_index_checked.is_none());
+    }
+
+    #[test]
+    fn search_dialog_checks_the_index_once_per_session_even_without_storage() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.add_file("src/UserController.java", CONTROLLER);
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        assert_eq!(host.tasks().len(), 1, "打开弹窗时建一次索引");
+        let first = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 1, "query": "users"}).to_string(),
+        );
+        assert_eq!(first["items"].as_array().map(Vec::len), Some(1), "storage 被拒时查询读会话内索引");
+        let second = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 2, "query": ""}).to_string(),
+        );
+        assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(host.tasks().len(), 1, "同一弹窗会话多次查询不得反复全量扫描");
+        let key = first["items"][0]["key"].as_str().unwrap();
+        let jump = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "jump", "seq": 3, "key": key}).to_string(),
+        );
+        assert_eq!(jump["ok"], true, "跳转也要能读会话内索引：{jump}");
+    }
+
+    #[test]
+    fn search_dialog_empty_index_does_not_rescan_for_each_query() {
+        let host = MockHost::install();
+        let mut plugin = RestfulToolkit::default();
+        for seq in [1, 2, 3] {
+            let value = search_dialog_events(
+                &host,
+                &mut plugin,
+                &serde_json::json!({"type": "query", "seq": seq, "query": "x"}).to_string(),
+            );
+            assert_eq!(value["indexState"], "empty");
+        }
+        assert_eq!(host.tasks().len(), 1, "空索引也只在首次查询时构建一次");
+    }
+
+    #[test]
+    fn search_dialog_reports_errors_and_empty_index() {
+        let host = MockHost::install();
+        let mut plugin = RestfulToolkit::default();
+        let bad = search_dialog_events(&host, &mut plugin, "{not json");
+        assert_eq!(bad["type"], "error");
+        assert_eq!(bad["seq"], 0, "非法 JSON 无法取序号时固定为 0");
+        assert_eq!(bad["request"], "unknown");
+        assert!(bad["message"].as_str().is_some());
+        let unknown = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "nope", "seq": 2}).to_string(),
+        );
+        assert_eq!(unknown["type"], "error");
+        assert_eq!(unknown["seq"], 2);
+        let missing_key = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "jump", "seq": 4}).to_string(),
+        );
+        assert_eq!(missing_key["type"], "error");
+        assert_eq!(missing_key["seq"], 4);
+        assert_eq!(missing_key["request"], "jump");
+        let empty = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 1, "query": "x"}).to_string(),
+        );
+        assert_eq!(empty["type"], "results");
+        assert_eq!(empty["indexState"], "empty");
+        assert!(empty["notice"].as_str().is_some());
+        let jump = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "jump", "seq": 2, "key": "r|missing|1|GET|/x"}).to_string(),
+        );
+        assert_eq!(jump["type"], "jump-result");
+        assert_eq!(jump["ok"], false);
+    }
+
+    #[test]
+    fn search_dialog_retries_after_failure_and_rechecks_when_project_switches() {
+        let host = MockHost::install();
+        host.set_project_root(None);
+        let mut plugin = RestfulToolkit::default();
+        let failed = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 1, "query": "x"}).to_string(),
+        );
+        assert_eq!(failed["indexState"], "empty");
+        assert!(plugin.search_index_checked.is_none(), "无项目构建失败不能锁死整个会话");
+
+        host.set_project_root(Some("/project"));
+        host.add_file("/project/src/UserController.java", CONTROLLER);
+        let built = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 2, "query": "users"}).to_string(),
+        );
+        assert_eq!(built["indexState"], "ready");
+        assert_eq!(built["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(plugin.search_index_checked.as_deref(), Some("/project"));
+
+        host.set_project_root(Some("/other"));
+        let orders = CONTROLLER.replace("/v1/users/{id}", "/v1/orders");
+        host.add_file("/other/src/OrderController.java", &orders);
+        let key = "r|/other/src/OrderController.java|6|GET|/api/v1/orders";
+        let jumped = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "jump", "seq": 3, "key": key}).to_string(),
+        );
+        assert_eq!(jumped["type"], "jump-result", "切项目后第一条是 jump 也要懒建索引：{jumped}");
+        assert_eq!(jumped["ok"], true, "{jumped}");
+        assert_eq!(plugin.search_index_checked.as_deref(), Some("/other"));
+        assert_eq!(host.tasks().len(), 2, "每次切项目只重建一次");
+    }
+
+    #[test]
+    fn search_dialog_sees_files_changed_and_rebuild_without_storage() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.add_file("/project/src/UserController.java", CONTROLLER);
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_GOTO_ROUTE, &host.invocation(), None).unwrap();
+        let first = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 1, "query": "users"}).to_string(),
+        );
+        assert_eq!(first["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(plugin.session_index.as_ref().map(|(root, _)| root.as_str()), Some("/project"));
+
+        let updated = CONTROLLER.replace("/v1/users/{id}", "/v1/members");
+        host.add_file("/project/src/UserController.java", &updated);
+        let changed = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
+            created: Vec::new(),
+            modified: vec!["/project/src/UserController.java".into()],
+            removed: Vec::new(),
+        });
+        plugin.last_flush = 0;
+        plugin.handle_events(&[changed], &host.invocation());
+        let after_change = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 2, "query": "members"}).to_string(),
+        );
+        assert_eq!(after_change["items"].as_array().map(Vec::len), Some(1), "文件变化后弹窗要看到新路由");
+        assert_eq!(after_change["items"][0]["path"], "/api/v1/members");
+        assert!(
+            plugin
+                .session_index
+                .as_ref()
+                .is_some_and(|(root, index)| root == "/project" && index.routes.iter().any(|route| route.path == "/api/v1/members")),
+            "storage 被拒时保存失败也要同步会话内索引"
+        );
+        assert!(host.storage().is_empty(), "storage 被拒时没有落盘");
+
+        let rebuilt = CONTROLLER.replace("/v1/users/{id}", "/v1/rebuilt");
+        host.add_file("/project/src/UserController.java", &rebuilt);
+        plugin.run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
+        let after_rebuild = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "query", "seq": 3, "query": "rebuilt"}).to_string(),
+        );
+        assert_eq!(after_rebuild["items"].as_array().map(Vec::len), Some(1), "手动重建后弹窗要看到新路由");
+        assert_eq!(after_rebuild["items"][0]["path"], "/api/v1/rebuilt");
+    }
+
+    #[test]
+    fn search_dialog_rejects_missing_or_invalid_seq() {
+        let host = MockHost::install();
+        let mut plugin = RestfulToolkit::default();
+        for (text, request) in [
+            (serde_json::json!({"type": "query", "query": "x"}).to_string(), "query"),
+            (serde_json::json!({"type": "jump", "key": "k"}).to_string(), "jump"),
+            (serde_json::json!({"type": "query", "seq": "7", "query": "x"}).to_string(), "query"),
+            (serde_json::json!({"type": "jump", "seq": -1, "key": "k"}).to_string(), "jump"),
+        ] {
+            let value = search_dialog_events(&host, &mut plugin, &text);
+            assert_eq!(value["type"], "error", "{text}");
+            assert_eq!(value["seq"], 0, "{text}");
+            assert_eq!(value["request"], request, "{text}");
+            assert!(value["message"].as_str().is_some_and(|message| !message.is_empty()), "{text}");
+        }
+        let unknown = search_dialog_events(
+            &host,
+            &mut plugin,
+            &serde_json::json!({"type": "nope", "seq": 5}).to_string(),
+        );
+        assert_eq!(unknown["type"], "error");
+        assert_eq!(unknown["seq"], 5);
+        let message = unknown["message"].as_str().unwrap();
+        assert!(message.contains("nope"), "{message}");
+        assert!(!message.contains('"'), "未知类型文案不要带 Debug 引号：{message}");
     }
 
     #[test]

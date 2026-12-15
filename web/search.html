@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title></title>
+<style>
+  :root {
+    color-scheme: dark;
+    --ui-bg: var(--openidea-bg, #1e1f22);
+    --ui-bg-elevated: var(--openidea-bg-elevated, #2b2d30);
+    --ui-bg-hover: var(--openidea-bg-hover, #34373c);
+    --ui-bg-selected: var(--openidea-bg-selected, #2e436e);
+    --ui-bg-input: var(--openidea-bg-input, #1b1c1f);
+    --ui-fg: var(--openidea-fg, #dfe1e5);
+    --ui-fg-strong: var(--openidea-fg-strong, #ffffff);
+    --ui-fg-muted: var(--openidea-fg-muted, #9da0a8);
+    --ui-border: var(--openidea-border, #43454a);
+    --ui-focus: var(--openidea-focus-ring, #4c8dff);
+    --ui-accent: var(--openidea-accent, #4c8dff);
+    --ui-danger: var(--openidea-danger, #f05252);
+    --ui-warning: var(--openidea-warning, #d9a441);
+    --ui-success: var(--openidea-success, #4caf7d);
+    --ui-font-ui: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    --ui-font-mono: "Cascadia Mono", Consolas, "SF Mono", Menlo, ui-monospace, monospace;
+    --ui-font-size: 13px;
+    --ui-radius: var(--openidea-radius-control, 6px);
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --ui-bg: var(--openidea-bg, #ffffff);
+    --ui-bg-elevated: var(--openidea-bg-elevated, #f7f8fa);
+    --ui-bg-hover: var(--openidea-bg-hover, #eef1f5);
+    --ui-bg-selected: var(--openidea-bg-selected, #dbe7ff);
+    --ui-bg-input: var(--openidea-bg-input, #ffffff);
+    --ui-fg: var(--openidea-fg, #1f2328);
+    --ui-fg-strong: var(--openidea-fg-strong, #111418);
+    --ui-fg-muted: var(--openidea-fg-muted, #656d76);
+    --ui-border: var(--openidea-border, #d0d4da);
+    --ui-focus: var(--openidea-focus-ring, #2563eb);
+    --ui-accent: var(--openidea-accent, #2563eb);
+    --ui-danger: var(--openidea-danger, #cf222e);
+    --ui-warning: var(--openidea-warning, #9a6700);
+    --ui-success: var(--openidea-success, #1a7f37);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex;
+    flex-direction: column;
+    background: var(--ui-bg);
+    color: var(--ui-fg);
+    font-family: var(--ui-font-ui);
+    font-size: var(--ui-font-size);
+    line-height: 1.4;
+    overflow: hidden;
+  }
+  .shell { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--ui-border);
+    background: var(--ui-bg-elevated);
+  }
+  .search-icon { color: var(--ui-fg-muted); font-size: 16px; line-height: 1; user-select: none; }
+  #query {
+    flex: 1;
+    min-width: 0;
+    height: var(--openidea-h-field, 28px);
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--ui-radius);
+    background: var(--ui-bg-input);
+    color: var(--ui-fg-strong);
+    font: inherit;
+    outline: none;
+  }
+  #query:focus { border-color: var(--ui-focus); box-shadow: 0 0 0 1px var(--ui-focus); }
+  #query::placeholder { color: var(--ui-fg-muted); }
+  .esc-key {
+    border: 1px solid var(--ui-border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: var(--ui-fg-muted);
+    font: 11px var(--ui-font-mono);
+    user-select: none;
+  }
+  .notice {
+    min-height: 0;
+    padding: 6px 12px;
+    color: var(--ui-fg-muted);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .notice:empty { display: none; }
+  .notice.error { color: var(--ui-danger); }
+  .notice.warn { color: var(--ui-warning); }
+  .results {
+    list-style: none;
+    margin: 0;
+    padding: 4px 6px 6px;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  .result {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 6px 8px;
+    border-radius: var(--ui-radius);
+    cursor: pointer;
+    outline: none;
+  }
+  .result:hover { background: var(--ui-bg-hover); }
+  .result.selected { background: var(--ui-bg-selected); }
+  .method {
+    flex: 0 0 auto;
+    min-width: 44px;
+    margin-top: 1px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    text-align: center;
+    font: 600 11px var(--ui-font-mono);
+    letter-spacing: 0.02em;
+    background: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+    color: var(--ui-accent);
+  }
+  .method.post { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 18%, transparent); }
+  .method.put, .method.patch { color: var(--ui-warning); background: color-mix(in srgb, var(--ui-warning) 18%, transparent); }
+  .method.delete { color: var(--ui-danger); background: color-mix(in srgb, var(--ui-danger) 18%, transparent); }
+  .method.any { color: var(--ui-fg-muted); background: color-mix(in srgb, var(--ui-fg-muted) 16%, transparent); }
+  .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .primary { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .path { color: var(--ui-fg-strong); font-family: var(--ui-font-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+  .handler { color: var(--ui-fg); font-family: var(--ui-font-mono); font-size: 12px; opacity: 0.9; overflow-wrap: anywhere; }
+  .secondary { display: flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--ui-fg-muted); font-size: 11.5px; }
+  .location { font-family: var(--ui-font-mono); overflow-wrap: anywhere; }
+  .description { overflow-wrap: anywhere; opacity: 0.82; }
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--ui-border);
+    color: var(--ui-fg-muted);
+    font-size: 11.5px;
+  }
+  .footer .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .footer .count { flex: 0 0 auto; font-family: var(--ui-font-mono); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="search-box">
+    <span class="search-icon" aria-hidden="true">⌕</span>
+    <input id="query" type="text" autofocus autocomplete="off" spellcheck="false"
+           role="combobox" aria-controls="results" aria-expanded="true" aria-autocomplete="list">
+    <kbd class="esc-key" aria-hidden="true">Esc</kbd>
+  </div>
+  <div id="notice" class="notice" role="status" aria-live="polite"></div>
+  <ul id="results" class="results" role="listbox"></ul>
+  <div class="footer">
+    <span id="hint" class="hint"></span>
+    <span id="count" class="count"></span>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var input = document.getElementById("query");
+  var resultsEl = document.getElementById("results");
+  var noticeEl = document.getElementById("notice");
+  var hintEl = document.getElementById("hint");
+  var countEl = document.getElementById("count");
+
+  var seq = 0;
+  var latestSeq = 0;
+  var latestJumpSeq = 0;
+  var jumpPending = false;
+  var debounceTimer = null;
+  var items = [];
+  var selected = 0;
+  var total = 0;
+  var hasMore = false;
+  var indexState = "ready";
+  var stateNotice = "";
+  var errorText = "";
+  var labels = {
+    title: "",
+    placeholder: "",
+    queryLabel: "",
+    resultsLabel: "",
+    idle: "",
+    noResults: "",
+    jumpFailed: ""
+  };
+
+  function post(message) {
+    if (window.openidea && typeof window.openidea.postMessage === "function") {
+      window.openidea.postMessage(JSON.stringify(message));
+    }
+  }
+
+  function sendQuery(query, currentSeq) {
+    post({ type: "query", seq: currentSeq, query: query });
+  }
+
+  function requestNow(query) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+    var current = ++seq;
+    latestSeq = current;
+    sendQuery(query, current);
+    return current;
+  }
+
+  function scheduleQuery() {
+    clearTimeout(debounceTimer);
+    // Invalidate any in-flight response as soon as the text changes.
+    var current = ++seq;
+    latestSeq = current;
+    selected = 0;
+    errorText = "";
+    debounceTimer = setTimeout(function () {
+      if (current === latestSeq) sendQuery(input.value, current);
+    }, 90);
+  }
+
+  function showError(text) {
+    errorText = text || labels.jumpFailed;
+    render();
+  }
+
+  function jumpSelected() {
+    if (jumpPending) return;
+    var item = items[selected];
+    if (!item || !item.key) return;
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+    jumpPending = true;
+    errorText = "";
+    var current = ++seq;
+    latestSeq = current;
+    latestJumpSeq = current;
+    post({ type: "jump", seq: current, key: item.key });
+    render();
+  }
+
+  function makeSpan(className, text) {
+    var el = document.createElement("span");
+    el.className = className;
+    el.textContent = text == null ? "" : String(text);
+    return el;
+  }
+
+  function applyLabels() {
+    if (labels.title) document.title = labels.title;
+    if (labels.placeholder) input.placeholder = labels.placeholder;
+    if (labels.queryLabel) input.setAttribute("aria-label", labels.queryLabel);
+    if (labels.resultsLabel) resultsEl.setAttribute("aria-label", labels.resultsLabel);
+  }
+
+  function dedupeDescription(location, description) {
+    var desc = description == null ? "" : String(description);
+    if (!desc) return "";
+    // 普通路由的 description 就是 location；带模块目标时重复 location 的前缀。
+    if (desc === location || location.indexOf(desc) === 0) return "";
+    return desc;
+  }
+
+  function render() {
+    applyLabels();
+    resultsEl.textContent = "";
+    var fragment = document.createDocumentFragment();
+    for (var i = 0; i < items.length; i++) {
+      (function (index, item) {
+        var li = document.createElement("li");
+        li.className = "result" + (index === selected ? " selected" : "");
+        li.id = "result-" + index;
+        li.dataset.index = String(index);
+        li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", index === selected ? "true" : "false");
+        var methodName = (item.method || "ANY").toUpperCase();
+        var method = makeSpan("method " + methodName.toLowerCase(), methodName);
+        li.appendChild(method);
+        var body = document.createElement("div");
+        body.className = "body";
+        var primary = document.createElement("div");
+        primary.className = "primary";
+        primary.appendChild(makeSpan("path", item.path || ""));
+        if (item.handler) primary.appendChild(makeSpan("handler", item.handler));
+        body.appendChild(primary);
+        var secondary = document.createElement("div");
+        secondary.className = "secondary";
+        var location = String(item.location || ((item.file || "") + (item.line ? ":" + item.line : "")));
+        secondary.appendChild(makeSpan("location", location));
+        var description = dedupeDescription(location, item.description);
+        if (description) {
+          secondary.appendChild(makeSpan("description", description));
+        }
+        body.appendChild(secondary);
+        li.appendChild(body);
+        li.addEventListener("mouseenter", function () {
+          if (selected !== index) {
+            selected = index;
+            render();
+          }
+        });
+        li.addEventListener("click", function () {
+          selected = index;
+          jumpSelected();
+        });
+        fragment.appendChild(li);
+      })(i, items[i]);
+    }
+    resultsEl.appendChild(fragment);
+
+    var message = errorText || stateNotice;
+    if (!message && indexState === "ready" && items.length === 0 && input.value.trim() !== "") {
+      message = labels.noResults;
+    }
+    if (!message && hasMore && items.length > 0) {
+      message = items.length + " / " + total;
+    }
+    noticeEl.textContent = message || "";
+    noticeEl.className = "notice" + (errorText ? " error" : (stateNotice ? " warn" : ""));
+
+    if (items.length > 0) {
+      hintEl.textContent = input.value.trim() === "" ? (labels.idle || "") : "";
+      countEl.textContent = total > items.length ? (items.length + " / " + total) : String(total || items.length);
+    } else {
+      hintEl.textContent = "";
+      countEl.textContent = "";
+    }
+
+    var active = document.getElementById("result-" + selected);
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function handleMessage(text) {
+    var msg;
+    try {
+      msg = JSON.parse(text);
+    } catch (err) {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "results") {
+      if (jumpPending || msg.seq !== latestSeq) return;
+      if (msg.labels && typeof msg.labels === "object") {
+        labels.title = msg.labels.title || labels.title;
+        labels.placeholder = msg.labels.placeholder || labels.placeholder;
+        labels.queryLabel = msg.labels.queryLabel || labels.queryLabel;
+        labels.resultsLabel = msg.labels.resultsLabel || labels.resultsLabel;
+        labels.idle = msg.labels.idle || labels.idle;
+        labels.noResults = msg.labels.noResults || labels.noResults;
+        labels.jumpFailed = msg.labels.jumpFailed || labels.jumpFailed;
+      }
+      items = Array.isArray(msg.items) ? msg.items : [];
+      total = typeof msg.total === "number" ? msg.total : items.length;
+      hasMore = !!msg.hasMore;
+      indexState = msg.indexState || "ready";
+      stateNotice = msg.notice || "";
+      errorText = "";
+      if (selected >= items.length) selected = items.length > 0 ? items.length - 1 : 0;
+      render();
+      return;
+    }
+    if (msg.type === "jump-result") {
+      if (msg.seq !== latestJumpSeq) return;
+      jumpPending = false;
+      if (msg.ok) {
+        closeDialog();
+      } else {
+        showError(msg.error || labels.jumpFailed);
+      }
+      return;
+    }
+    if (msg.type === "error") {
+      var errorSeq = typeof msg.seq === "number" ? msg.seq : 0;
+      var request = typeof msg.request === "string" ? msg.request : "";
+      // seq=0 表示消息无法解析出来源请求，不能按序号丢弃。
+      if (errorSeq !== 0) {
+        if (request === "jump") {
+          if (errorSeq !== latestJumpSeq) return;
+        } else if (request === "query") {
+          if (errorSeq !== latestSeq) return;
+        } else if (errorSeq !== latestSeq && errorSeq !== latestJumpSeq) {
+          return;
+        }
+      }
+      if (request === "jump" || errorSeq === 0 || errorSeq === latestJumpSeq) {
+        jumpPending = false;
+      }
+      showError(msg.message || labels.jumpFailed);
+    }
+  }
+
+  var closing = false;
+
+  function closeDialog() {
+    if (closing) return;
+    var dialog = window.openidea && window.openidea.dialog;
+    if (!dialog || typeof dialog.close !== "function") return;
+    closing = true;
+    try {
+      dialog.close();
+    } catch (err) {
+      closing = false;
+    }
+  }
+
+  function focusInput() {
+    if (!input) return;
+    try {
+      input.focus({ preventScroll: true });
+    } catch (err) {
+      try {
+        input.focus();
+      } catch (ignored) {}
+    }
+  }
+
+  function requestFocus() {
+    try {
+      if (typeof window.focus === "function") window.focus();
+    } catch (err) {}
+    focusInput();
+  }
+
+  function scheduleInitialFocus() {
+    focusInput();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(function () {
+        focusInput();
+        requestAnimationFrame(focusInput);
+      });
+    }
+    setTimeout(requestFocus, 0);
+    setTimeout(focusInput, 50);
+    setTimeout(focusInput, 200);
+  }
+
+  function shouldRefocus() {
+    var active = document.activeElement;
+    return !active || active === document.body || active === document.documentElement;
+  }
+
+  function onAnyKeyCapture(event) {
+    if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      focusInput();
+      return;
+    }
+    if (shouldRefocus()) focusInput();
+  }
+
+  function onAnyPointerCapture() {
+    if (shouldRefocus()) focusInput();
+  }
+
+  // Sandboxed popups may open without DOM focus; keep trying without blocking keys.
+  scheduleInitialFocus();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scheduleInitialFocus);
+  }
+  window.addEventListener("load", scheduleInitialFocus);
+  window.addEventListener("keydown", onAnyKeyCapture, true);
+  window.addEventListener("pointerdown", onAnyPointerCapture, true);
+  window.addEventListener("focus", focusInput);
+
+  input.addEventListener("input", scheduleQuery);
+  input.addEventListener("keydown", function (event) {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown") {
+      if (items.length === 0) return;
+      event.preventDefault();
+      selected = (selected + 1) % items.length;
+      render();
+    } else if (event.key === "ArrowUp") {
+      if (items.length === 0) return;
+      event.preventDefault();
+      selected = (selected - 1 + items.length) % items.length;
+      render();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      jumpSelected();
+    } else if (event.key === "Escape") {
+      if (event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      closeDialog();
+    }
+  });
+
+  // Escape priority even when focus left the input (e.g. after clicking the list).
+  window.addEventListener("keydown", function (event) {
+    if (event.isComposing || event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    closeDialog();
+  });
+
+  if (window.openidea && typeof window.openidea.onMessage === "function") {
+    window.openidea.onMessage(handleMessage);
+  }
+
+  requestNow("");
+})();
+</script>
+</body>
+</html>

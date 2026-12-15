@@ -52,5 +52,21 @@
   "Excluded {} test files": "已排除 {} 个测试文件",
   "Route has no source line: rebuild the index": "这条路由没有源码行号：请重建索引",
   "Old index (no line numbers): rebuild the index": "旧索引（缺少行号），请重建",
-  "未找到 Spring/JAX-RS/React 路由：先执行 Restful Toolkit: Rebuild Route Index，并确认项目里有 @RestController/@RequestMapping 或 react-router 路由声明": "未找到 Spring/JAX-RS/React 路由：先执行 Restful Toolkit: Rebuild Route Index，并确认项目里有 @RestController/@RequestMapping 或 react-router 路由声明"
+  "未找到 Spring/JAX-RS/React 路由：先执行 Restful Toolkit: Rebuild Route Index，并确认项目里有 @RestController/@RequestMapping 或 react-router 路由声明": "未找到 Spring/JAX-RS/React 路由：先执行 Restful Toolkit: Rebuild Route Index，并确认项目里有 @RestController/@RequestMapping 或 react-router 路由声明",
+  "Route Search": "路由搜索",
+  "Restful Toolkit: Go to Route (Legacy Picker)": "跳到路由（旧版选择器）",
+  "Search routes…": "搜索路由…",
+  "Type to search routes, or pick one below": "输入以搜索路由，或从下方选择（Tab 聚焦）",
+  "No routes match the query": "没有匹配的路由",
+  "Showing first {} of {} routes; refine the query": "只显示前 {} / {} 条路由，请输入更精确的关键词",
+  "Route not found in the index: rebuild the index": "索引中找不到这条路由，请重建索引",
+  "Route location is stale: rebuild the index": "源码位置已失效，请重建索引",
+  "Cannot open the route location": "无法打开路由位置",
+  "Search routes": "搜索路由",
+  "Routes": "路由",
+  "Invalid message JSON: {}": "消息 JSON 无效：{}",
+  "Missing message type": "缺少消息类型",
+  "Missing jump key": "缺少跳转路由标识",
+  "Missing or invalid message seq": "缺少或非法的消息序号",
+  "Unknown message type: {}": "未知消息类型：{}"
 }

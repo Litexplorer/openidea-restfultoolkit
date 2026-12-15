@@ -41,7 +41,10 @@ impl Views for RestfulToolkit {
     /// 参数：`view` 为视图 id，`event` 为宿主事件，`ctx` 为调用上下文。
     /// 核心流程：展开/收起只改本实例的展开集合并 `refresh_view` 重渲染；
     /// 激活按 key 前缀分流——模块展开、控制器与方法打开源码位置。
-    fn handle(&mut self, _view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view == crate::SEARCH_DIALOG_ID {
+            return self.handle_search_event(event, ctx);
+        }
         match event {
             ViewEvent::Expand(key) => {
                 if self.expanded.insert(key) {

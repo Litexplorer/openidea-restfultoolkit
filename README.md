@@ -104,7 +104,7 @@ one; the plugin then degrades with a readable message instead of failing.
 ## Commands
 
 - `Restful Toolkit: Rebuild Route Index` — full rebuild (diagnostics in `<plugin dir>/diagnostics.json`)
-- `Restful Toolkit: Go to Route` — one-step route picker
+- `Restful Toolkit: Go to Route` — self-drawn popup search bar (`Ctrl+Alt+\`, macOS `Meta+Alt+\`; ↑/↓, Enter jumps, Esc closes the popup; if the search box is not focused on open, press `Tab` or click it to focus); `Go to Route (Legacy Picker)` keeps the old picker
 - `Restful Toolkit: Copy Full URL` / `Copy Query Param` / `Copy RequestBody JSON`
 - `Restful Toolkit: Class to JSON` / `Compressed JSON` / `Bulk Value`
 - `Restful Toolkit: Send Request` — response lands in the details pane

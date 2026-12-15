@@ -52,5 +52,21 @@
   "Excluded {} test files": "Excluded {} test files",
   "Route has no source line: rebuild the index": "Route has no source line: rebuild the index",
   "Old index (no line numbers): rebuild the index": "Old index (no line numbers): rebuild the index",
-  "No Spring/JAX-RS/React routes found: run Restful Toolkit: Rebuild Route Index, and make sure the project has @RestController/@RequestMapping or a react-router route": "No Spring/JAX-RS/React routes found: run Restful Toolkit: Rebuild Route Index, and make sure the project has @RestController/@RequestMapping or a react-router route"
+  "No Spring/JAX-RS/React routes found: run Restful Toolkit: Rebuild Route Index, and make sure the project has @RestController/@RequestMapping or a react-router route": "No Spring/JAX-RS/React routes found: run Restful Toolkit: Rebuild Route Index, and make sure the project has @RestController/@RequestMapping or a react-router route",
+  "Route Search": "Route Search",
+  "Restful Toolkit: Go to Route (Legacy Picker)": "Restful Toolkit: Go to Route (Legacy Picker)",
+  "Search routes…": "Search routes…",
+  "Type to search routes, or pick one below": "Type to search routes, or pick one below (Tab focuses)",
+  "No routes match the query": "No routes match the query",
+  "Showing first {} of {} routes; refine the query": "Showing first {} of {} routes; refine the query",
+  "Route not found in the index: rebuild the index": "Route not found in the index: rebuild the index",
+  "Route location is stale: rebuild the index": "Route location is stale: rebuild the index",
+  "Cannot open the route location": "Cannot open the route location",
+  "Search routes": "Search routes",
+  "Routes": "Routes",
+  "Invalid message JSON: {}": "Invalid message JSON: {}",
+  "Missing message type": "Missing message type",
+  "Missing jump key": "Missing jump key",
+  "Missing or invalid message seq": "Missing or invalid message seq",
+  "Unknown message type: {}": "Unknown message type: {}"
 }

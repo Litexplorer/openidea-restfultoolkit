@@ -1,16 +1,16 @@
 id = "litexplorer.restful-toolkit"
 name = "Restful Toolkit"
-version = "0.5.6"
+version = "0.5.7"
 description = "Spring / JAX-RS / Kotlin / FastAPI / React / Vue route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints. Find routes with a double Shift, then the Routes tab; filter by a .ext suffix (e.g. /api.java), ext: or fw:."
 authors = ["OpenIDEA contributors"]
 license = "Apache-2.0"
-change-notes = "0.5.6 — routes are found with a double Shift and the Routes tab; Go to Route no longer binds Ctrl+Alt+N. The README documents .ext filters with screenshots."
+change-notes = "0.5.7 — Go to Route opens a self-drawn popup search bar (Ctrl+Alt+\\); the old picker stays as Go to Route (Legacy Picker). If the search box is not focused on open, press Tab or click it to focus."
 categories = ["frameworks", "tools"]
-engines.openidea = "^1.14"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 # The commands are declared below, so Find Action lists them before the code
 # loads; the plugin activates on the first command run.
-activation = ["on-command:*", "on-startup-finished", "on-view:restful-routes", "on-event:files-changed"]
+activation = ["on-command:*", "on-startup-finished", "on-view:restful-routes", "on-view:route-search", "on-event:files-changed"]
 
 # Only what every command needs is required; everything else can be refused
 # one by one and the plugin degrades with a readable message (US-E6-03).
@@ -85,6 +85,11 @@ title = "Restful Toolkit: Go to Route"
 category = "Restful Toolkit"
 
 [[contributes.commands]]
+id = "goto-route-legacy"
+title = "Restful Toolkit: Go to Route (Legacy Picker)"
+category = "Restful Toolkit"
+
+[[contributes.commands]]
 id = "test-parse"
 title = "Restful Toolkit: Run Parse"
 category = "Restful Toolkit"
@@ -105,6 +110,15 @@ schema = "settings.schema.json"
 [[contributes.settings.pages.actions]]
 title = "Test parse"
 command = "test-parse"
+
+# The route search popup (API 1.21): a lightweight popup page opened by `goto-route`.
+[[contributes.dialogs]]
+id = "route-search"
+title = "Route Search"
+web = "web/search.html"
+width = 560
+height = 420
+popup = true
 
 # `detail = true` shows the last response beside the tree (Response / Headers).
 [[contributes.views]]
@@ -181,6 +195,12 @@ mac = "Meta+Shift+R"
 command = "send-request"
 key = "Ctrl+Alt+R"
 mac = "Meta+Alt+R"
+
+# Go to Route popup: Ctrl+Alt+\ (API 1.21 event-code spelling for the backslash key).
+[[contributes.keymaps]]
+command = "goto-route"
+key = "Ctrl+Alt+Backslash"
+mac = "Meta+Alt+Backslash"
 
 # Search Everywhere tab: URL fragments and full URLs both work (US-E2-04).
 [[contributes.searchCategories]]

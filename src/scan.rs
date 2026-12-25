@@ -775,7 +775,12 @@ pub(crate) fn first_quoted(text: &str) -> Option<String> {
 fn handler_name(line: &str) -> Option<String> {
     let head = line[..line.find('(')?].trim_end();
     if head.is_empty() || head.contains('@') { return None; }
-    let start = head.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map_or(0, |i| i + 1);
+    // 按分隔符的字符 UTF-8 长度推进起点，避免中文标点这类多字节字符切出非法字节边界。
+    let start = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     head[start..].starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$').then(|| head[start..].to_string())
 }
 
@@ -860,6 +865,15 @@ mod tests {
         assert_eq!(endpoints.len(), 2);
         assert!(endpoints.iter().all(|e| !e.unresolved));
         assert_eq!(endpoints[0].path, "/users/{id}");
+    }
+
+    #[test]
+    fn multibyte_punctuation_before_handler_does_not_panic() {
+        let text = src("    /**\n     * 开关、不校验内部密钥供联调按应用主键(\n     */\n    @GetMapping(\"/ok\")\n    public void ok() {\n    }");
+        let endpoints = scan_file(&text);
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].path, "/ok");
+        assert_eq!(endpoints[0].handler, "ok");
     }
 
     #[test]

@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-restful-toolkit"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "openidea-plugin",
  "serde",

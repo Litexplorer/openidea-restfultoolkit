@@ -1,10 +1,10 @@
 id = "litexplorer.restful-toolkit"
 name = "Restful Toolkit"
-version = "0.5.8"
+version = "0.5.9"
 description = "Spring / JAX-RS / Kotlin / FastAPI / React / Vue route indexing in a text-only WASM sandbox: parse mappings from file text, join paths, publish endpoints. Find routes with a double Shift, then the Routes tab; filter by a .ext suffix (e.g. /api.java), ext: or fw:."
 authors = ["OpenIDEA contributors"]
 license = "Apache-2.0"
-change-notes = "0.5.8 — Fix a panic during route index rebuild when multibyte punctuation precedes a CJK identifier on a scanned line."
+change-notes = "0.5.9 — Bind saved extra headers to their origin so cookies/authorization are not sent to a different localhost port; includes the 0.5.8 route index rebuild panic fix."
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"

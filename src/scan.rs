@@ -820,10 +820,34 @@ fn jaxrs_method(name: &str) -> Option<HttpMethod> {
 }
 
 /// 参数：`line` 为一行源码。
-/// 核心流程：出现独立单词 class/interface/enum/record/object 即视为类型声明。
+/// 只识别声明前缀中的类型关键字，跳过修饰符和注解。
 pub(crate) fn is_type_line(line: &str) -> bool {
-    line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| matches!(word, "class" | "interface" | "enum" | "record" | "object"))
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(annotation) = rest.strip_prefix('@') {
+            if let Some((_, _, tail)) = parse_annotation(rest) {
+                rest = tail.trim_start();
+                continue;
+            }
+            let end = annotation.find(char::is_whitespace).unwrap_or(annotation.len());
+            if &annotation[..end] == "interface" {
+                return end < annotation.len();
+            }
+            rest = annotation[end..].trim_start();
+            continue;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        match word {
+            "class" | "interface" | "enum" | "record" | "object" => return true,
+            "public" | "protected" | "private" | "internal" | "abstract" | "static"
+            | "final" | "strictfp" | "sealed" | "non-sealed" | "open" | "data"
+            | "value" | "annotation" | "inner" | "companion" | "expect" | "actual" => {
+                rest = rest[end..].trim_start();
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// 从源码开头读取带括号的注解，返回名称、括号内参数与剩余源码。

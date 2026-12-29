@@ -1931,9 +1931,9 @@ fn looks_like_fastapi(text: &str) -> bool {
 }
 
 /// 解析器版本：改变解析行为时自增，使现有路由在下次刷新时全量重解析。
-pub const PARSER_VERSION: &str = "8";
+pub const PARSER_VERSION: &str = "9";
 
-/// 落盘格式：`{"parser_version": "8", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "9", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -4086,7 +4086,7 @@ export default [
 
     #[test]
     fn goto_route_shortcut_and_search_popup_focus_escape_contract() {
-        let manifest = include_str!("../plugin.toml");
+        let manifest = include_str!("../plugin.toml").replace("\r\n", "\n");
         let keymap = "[[contributes.keymaps]]\ncommand = \"goto-route\"\nkey = \"Ctrl+Alt+Backslash\"\nmac = \"Meta+Alt+Backslash\"";
         assert!(
             manifest.contains(keymap),
@@ -4127,7 +4127,9 @@ export default [
                 && page.contains("window.addEventListener(\"load\", scheduleInitialFocus)")
                 && page.contains("window.addEventListener(\"keydown\", onAnyKeyCapture, true)")
                 && page.contains("window.addEventListener(\"pointerdown\", onAnyPointerCapture, true)")
-                && page.contains("window.addEventListener(\"focus\", focusInput)"),
+                && page.contains("window.addEventListener(\"focus\", focusInput)")
+                && page.contains("document.hasFocus() && document.activeElement === input")
+                && page.contains("input.setRangeText(event.key"),
             "沙箱下要有安装/加载重试与 keydown/pointerdown 捕获阶段的兜底聚焦"
         );
         assert!(
@@ -4473,6 +4475,44 @@ public class TwoController {
         host.open_editor("/project/TwoController.java", "java", TWO_METHODS, &[(11, 4, 11, 4)]);
         RestfulToolkit::default().run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
         assert_eq!(url_of(&host), "http://localhost:8080/api/second");
+    }
+
+    #[test]
+    fn copies_the_mapping_of_methods_with_class_literals_in_parameter_annotations() {
+        let host = MockHost::install();
+        let source = r#"@RestController
+@RequestMapping("/web/hyAlarmInfo")
+class AlarmController {
+    @PostMapping("/uav")
+    public void uav() {}
+
+    @GetMapping("/achievement")
+    public Object achievement(@RequestParam("id") @JsonSerialize(using = ToStringSerializer.class) Long id) {
+        return null;
+    }
+
+    @GetMapping("/getPlayUrl")
+    public Object getPlayUrl(@RequestParam("id") @JsonSerialize(using = ToStringSerializer.class) Long id) {
+        return null;
+    }
+}
+"#;
+        let file = "/project/AlarmController.java";
+        let index = index::RouteIndex::from_files(vec![(file.to_string(), source.to_string())]);
+        assert_eq!(index.routes.len(), 3);
+        let mut plugin = RestfulToolkit::default();
+        for (line, handler) in [(7, "achievement"), (12, "getPlayUrl")] {
+            let path = format!("/web/hyAlarmInfo/{handler}");
+            assert!(index.routes.iter().any(|route| route.handler == handler && route.path == path));
+            host.open_editor(file, "java", source, &[(line, 4, line, 4)]);
+            let ctx = host.invocation();
+            plugin.run_command(CMD_COPY_FULL_URL, &ctx, None).unwrap();
+            assert_eq!(url_of(&host), format!("http://localhost:8080{path}"));
+            for command in [CMD_COPY_URL_PATH, CMD_COPY_ALL_URL_PATHS] {
+                plugin.run_command(command, &ctx, None).unwrap();
+                assert_eq!(host.clipboard().as_deref(), Some(path.as_str()));
+            }
+        }
     }
 
     #[test]

@@ -118,47 +118,49 @@ fn routes_of(file: &str, text: &str) -> Vec<Route> {
 fn routes_from(file: &str, text: &str, endpoints: Vec<scan::Endpoint>) -> Vec<Route> {
     let mut routes: Vec<Route> = Vec::new();
     for endpoint in endpoints {
-        let base = if endpoint.react {
-            String::new()
+        let bases = if endpoint.react {
+            vec![String::new()]
+        } else if endpoint.jaxrs {
+            vec![scan::jaxrs_class_path(text)]
         } else {
-            match class_path_above(text, endpoint.line) {
-                base if !base.is_empty() => base,
-                _ => scan::jaxrs_class_path(text),
-            }
+            let paths = class_paths_above(text, endpoint.line);
+            if paths.is_empty() { vec![String::new()] } else { paths }
         };
-        // 全部补前导 `/`：宿主会整批校验路径，缺斜杠会让整份 endpoints 作废。
-        let path = if endpoint.unresolved {
-            let raw = sanitize_unresolved(&endpoint.path);
-            if raw.starts_with('/') { raw } else { format!("/{raw}") }
-        } else {
-            let joined = url::join_url("", &base, &endpoint.path);
-            if !valid_path(&joined) {
-                continue;
-            }
-            joined
-        };
-        let route = Route {
-            method: verb(&endpoint.http_method).to_string(),
-            path,
-            handler: endpoint.handler,
-            line: endpoint.line,
-            file: file.to_string(),
-            unresolved: endpoint.unresolved,
-            framework: if endpoint.vue {
-                "vue-router".to_string()
-            } else if endpoint.react {
-                "react-router".to_string()
-            } else if endpoint.fastapi {
-                "fastapi".to_string()
-            } else if endpoint.jaxrs {
-                "jaxrs".to_string()
+        for base in bases {
+            // 全部补前导 `/`：宿主会整批校验路径，缺斜杠会让整份 endpoints 作废。
+            let path = if endpoint.unresolved {
+                let raw = sanitize_unresolved(&endpoint.path);
+                if raw.starts_with('/') { raw } else { format!("/{raw}") }
             } else {
-                "spring".to_string()
-            },
-            jump: endpoint.module.as_deref().map(|module| Jump { file: resolve_module(file, module), line: 1 }),
-        };
-        if !routes.contains(&route) {
-            routes.push(route);
+                let joined = url::join_url("", &base, &endpoint.path);
+                if !valid_path(&joined) {
+                    continue;
+                }
+                joined
+            };
+            let route = Route {
+                method: verb(&endpoint.http_method).to_string(),
+                path,
+                handler: endpoint.handler.clone(),
+                line: endpoint.line,
+                file: file.to_string(),
+                unresolved: endpoint.unresolved,
+                framework: if endpoint.vue {
+                    "vue-router".to_string()
+                } else if endpoint.react {
+                    "react-router".to_string()
+                } else if endpoint.fastapi {
+                    "fastapi".to_string()
+                } else if endpoint.jaxrs {
+                    "jaxrs".to_string()
+                } else {
+                    "spring".to_string()
+                },
+                jump: endpoint.module.as_deref().map(|module| Jump { file: resolve_module(file, module), line: 1 }),
+            };
+            if !routes.contains(&route) {
+                routes.push(route);
+            }
         }
     }
     routes
@@ -173,15 +175,6 @@ pub fn signature(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
-}
-
-/// 参数：`line` 为一行源码。
-/// 核心流程：这一行带的是不是类级 `@RequestMapping`；是则返回它括号内第一个双引号串。
-fn class_mapping_on(line: &str) -> Option<String> {
-    if !line.contains("RequestMapping") {
-        return None;
-    }
-    scan::first_quoted(line)
 }
 
 /// 参数：一行源码。
@@ -212,19 +205,19 @@ fn brace_delta(line: &str) -> i32 {
 
 /// 参数：`lines` 为全文按行切分，`open` 为发生作用域嵌套的那一行下标。
 /// 核心流程：从该行开始向上找类型声明；命中就看同行与上方注解块里的 `@RequestMapping`。
-fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
+fn declaration_mapping(lines: &[&str], open: usize) -> Option<Vec<String>> {
     let mut i = open;
     loop {
         let cur = lines[i].trim();
         if scan::is_type_line(cur) {
-            if let Some(found) = class_mapping_on(cur) {
+            if let Some(found) = scan::class_mapping_paths(cur) {
                 return Some(found);
             }
             // 声明上方的注解块（可夹空行与注释行）
             let mut j = i;
             while j > 0 {
                 let prev = lines[j - 1].trim();
-                if let Some(found) = class_mapping_on(prev) {
+                if let Some(found) = scan::class_mapping_paths(prev) {
                     return Some(found);
                 }
                 if prev.starts_with('@') || prev.is_empty() || prev.starts_with("//") || prev.starts_with('*') {
@@ -247,7 +240,7 @@ fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
 /// 取该声明（或它上方注解块）里的 `@RequestMapping` 当前缀；一个都没有则返回空串。
 /// 只认类型声明上的注解：前面方法上的 `@RequestMapping(value="/first")` 不再被当成类前缀；
 /// 嵌套类型自己没有映射时继续往外层找。
-pub(crate) fn class_path_above(text: &str, line: u32) -> String {
+fn class_paths_above(text: &str, line: u32) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let end = (line as usize).saturating_sub(1).min(lines.len());
     let mut depth = 0i32;
@@ -264,7 +257,12 @@ pub(crate) fn class_path_above(text: &str, line: u32) -> String {
         // 这个块没有类级映射：跨出去继续找更外层的类型
         depth += 1;
     }
-    String::new()
+    Vec::new()
+}
+
+/// 复制单个 URL 时使用声明顺序中的第一条前缀，索引则保留所有前缀。
+pub(crate) fn class_path_above(text: &str, line: u32) -> String {
+    class_paths_above(text, line).into_iter().next().unwrap_or_default()
 }
 
 /// 参数：`m` 为解析出的注解方法。

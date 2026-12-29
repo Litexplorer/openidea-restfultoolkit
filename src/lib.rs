@@ -1872,10 +1872,10 @@ fn looks_like_fastapi(text: &str) -> bool {
     scan::looks_like_fastapi(text)
 }
 
-/// 解析器版本：改变解析行为时自增，旧索引会被整份丢弃并全量重解析。
-pub const PARSER_VERSION: &str = "5";
+/// 解析器版本：改变解析行为时自增，清空旧签名以便在下次刷新时全量重解析。
+pub const PARSER_VERSION: &str = "6";
 
-/// 落盘格式：`{"parser_version": "5", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "6", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -2431,6 +2431,21 @@ public class UserController {
     }
 
     #[test]
+    fn copies_first_class_path_instead_of_the_mapping_name() {
+        let host = MockHost::install();
+        host.add_file("application.properties", "server.port=10092\n");
+        let source = r#"@RestController
+@RequestMapping(name = "用户信息-常用模块", value = {"front/commonService", "other"})
+public class UserController {
+    @PostMapping("/loginLocation/post")
+    public String login() { return "ok"; }
+}"#;
+        host.open_editor("/project/UserController.java", "java", source, &[]);
+        RestfulToolkit::default().run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
+        assert_eq!(url_of(&host), "http://localhost:10092/front/commonService/loginLocation/post");
+    }
+
+    #[test]
     fn base_url_comes_from_the_config_files() {
         let host = MockHost::install();
         host.add_file("application.yml", "server:\n  port: 8081\n  servlet:\n    context-path: /gateway\n");
@@ -2500,7 +2515,7 @@ public class UserController {
     fn an_older_compatible_index_survives_the_upgrade() {
         let host = MockHost::install();
         let root = root_of(&host);
-        storage::set(&scoped_key(INDEX_KEY, Some(&root)), r#"{"parser_version":"4","routes":[]}"#).unwrap();
+        storage::set(&scoped_key(INDEX_KEY, Some(&root)), r#"{"parser_version":"5","routes":[]}"#).unwrap();
         storage::set(&scoped_key(SIGNATURE_KEY, Some(&root)), "{}").unwrap();
         assert!(invalidate_derived(Some(&root)), "更旧的版本要求一次重扫");
         assert!(storage::get(&scoped_key(INDEX_KEY, Some(&root))).unwrap().is_some(), "兼容索引不删");

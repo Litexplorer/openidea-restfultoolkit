@@ -27,9 +27,70 @@ pub struct Endpoint {
 }
 
 /// 参数：`text` 为 Java 源码全文。
-/// 核心流程：取首个含 `RequestMapping` 的行 → 解析括号内第一个双引号串；没有则空串。
+/// 核心流程：单地址场景取类级映射声明的第一条路径，忽略 import 和非路径属性。
 pub fn class_base_path(text: &str) -> String {
-    text.lines().find(|l| l.contains("RequestMapping")).and_then(first_quoted).unwrap_or_default()
+    for line in text.lines() {
+        if let Some(paths) = class_mapping_paths(line) {
+            return paths.into_iter().next().unwrap_or_default();
+        }
+        if is_type_line(line) {
+            break;
+        }
+    }
+    String::new()
+}
+
+/// 过滤注解参数里的旧值和说明，字符串中的斜杠保持原样。
+fn mapping_without_comments(line: &str) -> String {
+    let mut clean = String::new();
+    let mut i = 0;
+    while i < line.len() {
+        if let Some(next) = crate::js_source::skip_comment(line, i) {
+            clean.push(' ');
+            i = next;
+        } else {
+            let end = if line.as_bytes()[i] == b'"' {
+                crate::js_source::skip_string(line, i)
+            } else {
+                i + line[i..].chars().next().map_or(1, char::len_utf8)
+            };
+            clean.push_str(&line[i..end]);
+            i = end;
+        }
+    }
+    clean
+}
+
+/// 类与方法共用同一套路径参数规则。只解析当前注解，避免读入同行其他注解的字符串。
+pub(crate) fn class_mapping_paths(line: &str) -> Option<Vec<String>> {
+    if !line.contains("RequestMapping") {
+        return None;
+    }
+    let line = mapping_without_comments(line);
+    let mut rest = line.trim_start();
+    while let Some(annotation) = rest.strip_prefix('@') {
+        let name = annotation_short_name(annotation);
+        let end = annotation.find(|c: char| c == '(' || c.is_whitespace()).unwrap_or(annotation.len());
+        rest = annotation[end..].trim_start();
+        let args = if rest.starts_with('(') {
+            let close = crate::js_source::balanced_end(rest, 0)?;
+            let args = &rest[1..close - 1];
+            rest = rest[close..].trim_start();
+            args
+        } else {
+            ""
+        };
+        if name == "RequestMapping" {
+            let slot = path_slot(args)?;
+            // 拼接表达式保留原有的单路径回退，不能将各个片段当成独立别名。
+            let mut paths = quoted_values(&slot.text);
+            if has_concat(&slot.text) {
+                paths.truncate(1);
+            }
+            return Some(paths);
+        }
+    }
+    None
 }
 
 /// 参数：`text` 为 Java 源码全文，行的编号按 1 基计。

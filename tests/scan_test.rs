@@ -160,6 +160,66 @@ fn localized_inline_jsx_keeps_scanning() {
     assert_eq!(endpoints[0].path, "/hello");
 }
 
+#[test]
+fn class_mapping_reads_only_path_attributes_and_indexes_each_alias() {
+    for args in [
+        r#"name = "操控3", value = {"web/operate", "mapi/operate"}"#,
+        r#"value = {"web/operate", "mapi/operate"}, name = "操控3""#,
+        r#"produces = "application/json", path = {"web/operate", "mapi/operate"}"#,
+        r#"/* mapping */ value = {"web/operate", /* "removed" */ "mapi/operate"}"#,
+        r#"{"web/operate", "mapi/operate"}"#,
+    ] {
+        let src = format!(r#"import org.springframework.web.bind.annotation.RequestMapping;
+@RestController
+@RequestMapping({args})
+public class OperationController {{
+    @GetMapping({{"/a", "/b"}})
+    public void run() {{}}
+}}"#);
+        assert_eq!(class_base_path(&src), "web/operate");
+        let index = RouteIndex::from_files(vec![("src/Operation.java".into(), src)]);
+        let paths: Vec<&str> = index.routes.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/web/operate/a", "/mapi/operate/a", "/web/operate/b", "/mapi/operate/b"]);
+    }
+}
+
+#[test]
+fn a_class_mapping_with_only_metadata_has_no_prefix() {
+    let src = r#"@RequestMapping(name = "用户管理", headers = "version=1")
+public class Users {
+    @GetMapping("/users")
+    public void list() {}
+}"#;
+    assert_eq!(class_base_path(src), "");
+    let index = RouteIndex::from_files(vec![("src/Users.java".into(), src.into())]);
+    assert_eq!(index.routes.len(), 1);
+    assert_eq!(index.routes[0].path, "/users");
+}
+
+#[test]
+fn only_class_path_literals_can_create_aliases() {
+    let src = "public class Users {\n    @RequestMapping(\"/list\")\n    public void list() {}\n}";
+    assert_eq!(class_base_path(src), "");
+    for args in [r#""/api" + "/v1""#, "BASE_PATH"] {
+        let source = format!("@RequestMapping({args})\n{src}");
+        let index = RouteIndex::from_files(vec![("Users.java".into(), source)]);
+        assert_eq!(index.routes.len(), 1);
+        assert!(!index.routes[0].path.contains("BASE_PATH"));
+    }
+}
+
+#[test]
+fn kotlin_class_aliases_ignore_other_annotations() {
+    let src = r#"@Tag("Ops") @RequestMapping(name = "管理", path = ["/a", "/b"])
+class Controller {
+    @GetMapping("/list")
+    fun list(): String = "ok"
+}"#;
+    let index = RouteIndex::from_files(vec![("Ops.kt".into(), src.into())]);
+    let paths: Vec<_> = index.routes.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/a/list", "/b/list"]);
+}
+
 // 覆盖点：类前缀只取所属类型声明上的 @RequestMapping，不会被上一个方法的注解带偏。
 #[test]
 fn class_prefix_ignores_earlier_method_mappings() {

@@ -1268,7 +1268,7 @@ impl RestfulToolkit {
         let request = HttpRequest {
             method: method.clone(),
             url: url.clone(),
-            headers: extra_headers(),
+            headers: scoped_extra_headers(&url),
             body: body.map(String::into_bytes),
             timeout_ms: Some(timeout),
         };
@@ -2382,6 +2382,17 @@ fn extra_headers() -> Vec<(String, String)> {
         .collect()
 }
 
+/// 参数：`target_url` 为本次实际请求地址。
+/// 核心流程：读显式绑定的 `extraHeadersOrigin`，为空回落到 `baseUrl` →
+/// 取绑定 origin 与目标 URL 的 scheme/host/port 比对，一致才附带 `extraHeaders`；
+/// 绑定缺失、非法或 origin 不一致时返回空，避免凭证发给其他服务。
+fn scoped_extra_headers(target_url: &str) -> Vec<(String, String)> {
+    let bound = setting_text("extraHeadersOrigin").unwrap_or_else(default_base_url);
+    let Some(bound_origin) = url::origin(&bound) else { return Vec::new() };
+    let Some(target_origin) = url::origin(target_url) else { return Vec::new() };
+    if bound_origin == target_origin { extra_headers() } else { Vec::new() }
+}
+
 /// 参数：无（读 `baseUrl` 设置）。
 /// 核心流程：有设置用设置，否则 `DEFAULT_BASE_URL`；给拿不到配置文件的路径与没有项目的窗口用。
 pub(crate) fn default_base_url() -> String {
@@ -3108,6 +3119,69 @@ public class OrderController {
         host.set_setting("extraHeaders", "\"Cookie: sid=1\\nX-Trace: abc\"");
         host.on_fetch(|request| {
             assert_eq!(request.headers, vec![("Cookie".to_string(), "sid=1".to_string()), ("X-Trace".to_string(), "abc".to_string())]);
+            Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() })
+        });
+        RestfulToolkit::default()
+            .run_command(CMD_SEND_REQUEST, &host.invocation(), Some("http://localhost:8080/api"))
+            .unwrap();
+    }
+
+    #[test]
+    fn extra_headers_are_omitted_when_the_resolved_origin_differs() {
+        let host = MockHost::install().with_capabilities(&["net:localhost", "project.read", "editor.read"]);
+        host.set_setting("baseUrl", "\"http://localhost:8080\"");
+        host.set_setting("extraHeaders", "\"Cookie: sid=1\\nAuthorization: Bearer secret\"");
+        host.add_file("application.yml", "server:\n  port: 8081\n");
+        host.open_editor("/project/UserController.java", "java", CONTROLLER, &[]);
+        host.on_fetch(|request| {
+            assert_eq!(request.url, "http://localhost:8081/api/v1/users/{id}?id=0");
+            assert!(request.headers.is_empty(), "目标 origin 与绑定不一致时不得携带 extraHeaders：{:?}", request.headers);
+            Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() })
+        });
+        RestfulToolkit::default().run_command(CMD_SEND_REQUEST, &host.invocation(), None).unwrap();
+        assert_eq!(host.requests().len(), 1);
+    }
+
+    #[test]
+    fn extra_headers_follow_an_explicit_origin_binding() {
+        let host = MockHost::install().with_capabilities(&["net:localhost", "project.read", "editor.read"]);
+        host.set_setting("baseUrl", "\"http://localhost:8080\"");
+        host.set_setting("extraHeadersOrigin", "\"http://localhost:8081\"");
+        host.set_setting("extraHeaders", "\"Cookie: sid=1\"");
+        host.add_file("application.yml", "server:\n  port: 8081\n");
+        host.open_editor("/project/UserController.java", "java", CONTROLLER, &[]);
+        host.on_fetch(|request| {
+            assert_eq!(request.url, "http://localhost:8081/api/v1/users/{id}?id=0");
+            assert_eq!(request.headers, vec![("Cookie".to_string(), "sid=1".to_string())]);
+            Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() })
+        });
+        RestfulToolkit::default().run_command(CMD_SEND_REQUEST, &host.invocation(), None).unwrap();
+        assert_eq!(host.requests().len(), 1);
+    }
+
+    #[test]
+    fn extra_headers_are_omitted_for_other_ports_on_explicit_urls() {
+        let host = MockHost::install().with_capabilities(&["net:localhost"]);
+        host.set_setting("baseUrl", "\"http://localhost:8080\"");
+        host.set_setting("extraHeaders", "\"Cookie: sid=1\"");
+        host.on_fetch(|request| {
+            assert_eq!(request.url, "http://localhost:8081/api");
+            assert!(request.headers.is_empty(), "不同端口的请求不得携带 extraHeaders：{:?}", request.headers);
+            Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() })
+        });
+        RestfulToolkit::default()
+            .run_command(CMD_SEND_REQUEST, &host.invocation(), Some("http://localhost:8081/api"))
+            .unwrap();
+    }
+
+    #[test]
+    fn malformed_extra_headers_origin_fails_closed() {
+        let host = MockHost::install().with_capabilities(&["net:localhost"]);
+        host.set_setting("baseUrl", "\"http://localhost:8080\"");
+        host.set_setting("extraHeadersOrigin", "\"not-an-origin\"");
+        host.set_setting("extraHeaders", "\"Cookie: sid=1\"");
+        host.on_fetch(|request| {
+            assert!(request.headers.is_empty(), "绑定 origin 非法时不得携带 extraHeaders：{:?}", request.headers);
             Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() })
         });
         RestfulToolkit::default()

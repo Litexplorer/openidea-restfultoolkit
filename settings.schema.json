@@ -15,7 +15,13 @@
     "extraHeaders": {
       "type": "string",
       "title": "Extra headers",
-      "description": "One Name: Value per line, added to every request this plugin sends (for example an auth cookie).",
+      "description": "One Name: Value per line, sent only to requests whose origin matches extraHeadersOrigin (or baseUrl's origin when empty), for example an auth cookie.",
+      "default": ""
+    },
+    "extraHeadersOrigin": {
+      "type": "string",
+      "title": "Extra headers origin",
+      "description": "Origin (scheme://host[:port]) allowed to receive extraHeaders. Empty uses baseUrl's origin. When Send Request resolves to another origin, extraHeaders are left out.",
       "default": ""
     },
     "groupBy": {

@@ -73,7 +73,8 @@ still leaves a hit; otherwise the query is retried literally, so real dotted pat
 |---|---|---|---|
 | `baseUrl` | string | `http://localhost:8080` | Fallback base URL when no config file gives a port/context-path |
 | `requestTimeoutMs` | integer | `30000` | Timeout for *Send Request* |
-| `extraHeaders` | string | empty | `Name: Value` lines added to every request |
+| `extraHeaders` | string | empty | `Name: Value` lines sent only when the request origin matches `extraHeadersOrigin` (or `baseUrl`'s origin) |
+| `extraHeadersOrigin` | string | empty | Explicit `scheme://host[:port]` allowed to receive `extraHeaders`; empty binds them to `baseUrl`'s origin |
 | `groupBy` | `module` / `controller` | `module` | Tree grouping |
 | `activeProfile` | string | empty | Overrides `spring.profiles.active` |
 | `maxDepth` | integer | `4` | JSON nesting limit |

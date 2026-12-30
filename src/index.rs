@@ -15,6 +15,8 @@ pub struct Route {
     pub method: String,
     pub path: String,
     pub handler: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub line: u32,
     pub file: String,
     /// 路径没能静态解析（原文保留），复制 URL 时据此提示。
@@ -118,29 +120,26 @@ fn routes_of(file: &str, text: &str) -> Vec<Route> {
 fn routes_from(file: &str, text: &str, endpoints: Vec<scan::Endpoint>) -> Vec<Route> {
     let mut routes: Vec<Route> = Vec::new();
     for endpoint in endpoints {
-        let base = if endpoint.react {
-            String::new()
-        } else {
-            match class_path_above(text, endpoint.line) {
-                base if !base.is_empty() => base,
-                _ => scan::jaxrs_class_path(text),
-            }
-        };
         // 全部补前导 `/`：宿主会整批校验路径，缺斜杠会让整份 endpoints 作废。
-        let path = if endpoint.unresolved {
+        let paths = if endpoint.unresolved {
             let raw = sanitize_unresolved(&endpoint.path);
-            if raw.starts_with('/') { raw } else { format!("/{raw}") }
+            vec![if raw.starts_with('/') { raw } else { format!("/{raw}") }]
         } else {
-            let joined = url::join_url("", &base, &endpoint.path);
-            if !valid_path(&joined) {
-                continue;
-            }
-            joined
+            let bases = if endpoint.react {
+                vec![String::new()]
+            } else {
+                class_paths_above(text, endpoint.line)
+                    .filter(|paths| paths.iter().any(|path| !path.is_empty()))
+                    .unwrap_or_else(|| vec![scan::jaxrs_class_path(text)])
+            };
+            bases.iter().map(|base| url::join_url("", base, &endpoint.path))
+                .filter(|path| valid_path(path)).collect()
         };
-        let route = Route {
+        let mut route = Route {
             method: verb(&endpoint.http_method).to_string(),
-            path,
+            path: String::new(),
             handler: endpoint.handler,
+            name: endpoint.name,
             line: endpoint.line,
             file: file.to_string(),
             unresolved: endpoint.unresolved,
@@ -157,8 +156,11 @@ fn routes_from(file: &str, text: &str, endpoints: Vec<scan::Endpoint>) -> Vec<Ro
             },
             jump: endpoint.module.as_deref().map(|module| Jump { file: resolve_module(file, module), line: 1 }),
         };
-        if !routes.contains(&route) {
-            routes.push(route);
+        for path in paths {
+            route.path = path;
+            if !routes.contains(&route) {
+                routes.push(route.clone());
+            }
         }
     }
     routes
@@ -175,19 +177,9 @@ pub fn signature(text: &str) -> u64 {
     hash
 }
 
-/// 参数：`line` 为一行源码。
-/// 核心流程：这一行带的是不是类级 `@RequestMapping`；是则返回它括号内第一个双引号串。
-fn class_mapping_on(line: &str) -> Option<String> {
-    if !line.contains("RequestMapping") {
-        return None;
-    }
-    scan::first_quoted(line)
-}
-
 /// 参数：一行源码。
-/// 核心流程：跳过字符串与注释后统计花括号走向：`}` 记 +1、`{` 记 -1。
-/// 从端点往文件头回看时，累计为负的那一行就是打开了外层块的 `{`。
-fn brace_delta(line: &str) -> i32 {
+/// 跳过字符串和注释，统计右括号数减左括号数。
+fn delimiter_delta(line: &str, left: u8, right: u8) -> i32 {
     let mut delta = 0i32;
     let mut i = 0usize;
     while i < line.len() {
@@ -201,8 +193,8 @@ fn brace_delta(line: &str) -> i32 {
             continue;
         }
         match b {
-            b'}' => delta += 1,
-            b'{' => delta -= 1,
+            b if b == right => delta += 1,
+            b if b == left => delta -= 1,
             _ => {}
         }
         i += line[i..].chars().next().map_or(1, char::len_utf8);
@@ -212,23 +204,34 @@ fn brace_delta(line: &str) -> i32 {
 
 /// 参数：`lines` 为全文按行切分，`open` 为发生作用域嵌套的那一行下标。
 /// 核心流程：从该行开始向上找类型声明；命中就看同行与上方注解块里的 `@RequestMapping`。
-fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
+fn declaration_mapping(lines: &[&str], open: usize) -> Option<Vec<String>> {
     let mut i = open;
     loop {
         let cur = lines[i].trim();
         if scan::is_type_line(cur) {
-            if let Some(found) = class_mapping_on(cur) {
+            if let Some(found) = scan::request_mapping_paths(cur) {
                 return Some(found);
             }
             // 声明上方的注解块（可夹空行与注释行）
             let mut j = i;
             while j > 0 {
-                let prev = lines[j - 1].trim();
-                if let Some(found) = class_mapping_on(prev) {
+                let mut start = j - 1;
+                let mut depth = delimiter_delta(lines[start], b'(', b')');
+                while depth > 0 && start > 0 {
+                    start -= 1;
+                    depth += delimiter_delta(lines[start], b'(', b')');
+                }
+                let prev = lines[start].trim();
+                let multiline;
+                let annotation = if start == j - 1 { prev } else {
+                    multiline = lines[start..j].join("\n");
+                    multiline.as_str()
+                };
+                if let Some(found) = scan::request_mapping_paths(annotation) {
                     return Some(found);
                 }
                 if prev.starts_with('@') || prev.is_empty() || prev.starts_with("//") || prev.starts_with('*') {
-                    j -= 1;
+                    j = start;
                     continue;
                 }
                 break;
@@ -244,27 +247,27 @@ fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
 
 /// 参数：`text` 为文件全文，`line` 为该端点注解所在的 1 基行号。
 /// 核心流程：从端点往文件头按花括号回看，每跨进一个外层块就认它的类型声明，
-/// 取该声明（或它上方注解块）里的 `@RequestMapping` 当前缀；一个都没有则返回空串。
+/// 取该声明（或它上方注解块）里的全部 `@RequestMapping` 前缀。
 /// 只认类型声明上的注解：前面方法上的 `@RequestMapping(value="/first")` 不再被当成类前缀；
 /// 嵌套类型自己没有映射时继续往外层找。
-pub(crate) fn class_path_above(text: &str, line: u32) -> String {
+pub(crate) fn class_paths_above(text: &str, line: u32) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
     let end = (line as usize).saturating_sub(1).min(lines.len());
     let mut depth = 0i32;
     let mut i = end;
     while i > 0 {
         i -= 1;
-        depth += brace_delta(lines[i]);
+        depth += delimiter_delta(lines[i], b'{', b'}');
         if depth >= 0 {
             continue;
         }
         if let Some(found) = declaration_mapping(&lines, i) {
-            return found;
+            return Some(found);
         }
         // 这个块没有类级映射：跨出去继续找更外层的类型
         depth += 1;
     }
-    String::new()
+    None
 }
 
 /// 参数：`m` 为解析出的注解方法。

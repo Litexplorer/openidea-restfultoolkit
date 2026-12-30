@@ -68,6 +68,7 @@ mod tests {
             method: method.into(),
             path: path.into(),
             handler: handler.into(),
+            name: None,
             line,
             file: file.into(),
             unresolved: false,

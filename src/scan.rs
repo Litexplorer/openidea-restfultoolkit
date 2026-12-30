@@ -11,6 +11,7 @@ pub struct Endpoint {
     pub http_method: HttpMethod,
     pub path: String,
     pub handler: String,
+    pub name: Option<String>,
     pub line: u32,
     /// 路径没能静态解析（常量、拼接、`${...}` 占位符），`path` 里保留原文。
     pub unresolved: bool,
@@ -27,9 +28,29 @@ pub struct Endpoint {
 }
 
 /// 参数：`text` 为 Java 源码全文。
-/// 核心流程：取首个含 `RequestMapping` 的行 → 解析括号内第一个双引号串；没有则空串。
+/// 取首个 `@RequestMapping` 的第一个映射路径；没有则返回空串。
 pub fn class_base_path(text: &str) -> String {
-    text.lines().find(|l| l.contains("RequestMapping")).and_then(first_quoted).unwrap_or_default()
+    text.lines().find_map(request_mapping_paths).and_then(|paths| paths.into_iter().next()).unwrap_or_default()
+}
+
+/// 从行首注解中查找 `@RequestMapping`，复用方法级映射的路径参数解析。
+pub(crate) fn request_mapping_paths(line: &str) -> Option<Vec<String>> {
+    let mut rest = line.trim_start();
+    while let Some(annotation) = rest.strip_prefix('@') {
+        let name_end = annotation.find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(annotation.len());
+        let tail = annotation[name_end..].trim_start();
+        if !tail.starts_with('(') {
+            rest = tail;
+            continue;
+        }
+        let end = crate::js_source::balanced_end(tail, 0)?;
+        if annotation_short_name(&annotation[..name_end]) == "RequestMapping" {
+            return Some(value_paths(&tail[1..end - 1]).0);
+        }
+        rest = tail[end..].trim_start();
+    }
+    None
 }
 
 /// 参数：`text` 为 Java 源码全文，行的编号按 1 基计。
@@ -136,6 +157,7 @@ pub fn scan_fastapi_with(text: &str, resolver: PrefixResolver<'_>) -> Vec<Endpoi
         out.push(Endpoint {
             http_method: call.method,
             path,
+            name: None,
             handler,
             line: call.line,
             unresolved,
@@ -357,6 +379,7 @@ fn find_def(lines: &[&str]) -> Option<(String, usize)> {
 struct Pending {
     methods: Vec<HttpMethod>,
     paths: Vec<String>,
+    name: Option<String>,
     line: u32,
     unresolved: bool,
 }
@@ -373,6 +396,9 @@ impl Pending {
         if !other.paths.is_empty() {
             self.paths = other.paths;
         }
+        if other.name.is_some() {
+            self.name = other.name;
+        }
         self.unresolved |= other.unresolved;
         if self.line == 0 {
             self.line = other.line;
@@ -381,9 +407,10 @@ impl Pending {
 
     /// 参数：`handler` 为方法名。
     /// 核心流程：路径（缺省空串）× 动词各产出一条端点，顺序与注解里一致。
-    fn emit(self, handler: &str) -> Vec<Endpoint> {
+    fn emit(self, handler: &str, doc: Option<String>) -> Vec<Endpoint> {
         let paths = if self.paths.is_empty() { vec![String::new()] } else { self.paths };
         let methods = if self.methods.is_empty() { vec![HttpMethod::RequestMapping] } else { self.methods };
+        let name = self.name.or(doc);
         let mut out = Vec::new();
         for method in &methods {
             for path in &paths {
@@ -391,6 +418,7 @@ impl Pending {
                     http_method: method.clone(),
                     path: path.clone(),
                     handler: handler.to_string(),
+                    name: name.clone(),
                     line: self.line,
                     unresolved: self.unresolved,
                     jaxrs: false,
@@ -412,8 +440,19 @@ fn scan_annotated(text: &str, kotlin: bool) -> Vec<Endpoint> {
     let mut out = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut in_block = false;
-    for (idx, raw) in text.lines().enumerate() {
+    let mut doc = None;
+    let mut offset = 0;
+    let mut annotation_end = 0;
+    for (idx, raw) in text.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += raw.len();
+        if start < annotation_end {
+            continue;
+        }
         let line = raw.trim();
+        if !in_block && line.starts_with("/**") {
+            doc = javadoc_name(text[start..].trim_start());
+        }
         if in_block || line.starts_with("/*") {
             in_block = !line.contains("*/");
             continue;
@@ -421,12 +460,14 @@ fn scan_annotated(text: &str, kotlin: bool) -> Vec<Endpoint> {
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
-        if is_type_line(line) {
-            pending = None;
-            continue;
-        }
         if line.starts_with('@') {
-            if let Some((name, args)) = parse_annotation(line) {
+            if let Some((name, args, tail)) = parse_annotation(text[start..].trim_start()) {
+                annotation_end = text.len() - tail.len();
+                if is_type_line(tail.lines().next().unwrap_or_default()) {
+                    pending = None;
+                    doc = None;
+                    continue;
+                }
                 if let Some(found) = spring_pending(name, args, idx as u32 + 1) {
                     let mut next = found;
                     if let Some(mut current) = pending.take() {
@@ -435,17 +476,39 @@ fn scan_annotated(text: &str, kotlin: bool) -> Vec<Endpoint> {
                     }
                     pending = Some(next);
                 }
+            } else if is_type_line(line) {
+                pending = None;
+                doc = None;
             }
+            continue;
+        }
+        if is_type_line(line) {
+            pending = None;
+            doc = None;
             continue;
         }
         let handler = if kotlin { kotlin_handler(line) } else { handler_name(line) };
         if let Some(handler) = handler {
             if let Some(pending) = pending.take() {
-                out.extend(pending.emit(&handler));
+                out.extend(pending.emit(&handler, doc.take()));
             }
         }
+        doc = None;
     }
     out
+}
+
+/// 取方法文档正文，略过行首星号和 `@param` 等块标签。
+fn javadoc_name(source: &str) -> Option<String> {
+    let (comment, _) = source.split_once("*/")?;
+    let name = comment.strip_prefix("/*")?
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*').trim())
+        .take_while(|line| !line.starts_with('@'))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
 }
 
 /// 参数：`text` 为 JAX-RS 源码全文（Java 或 Kotlin）。
@@ -505,6 +568,7 @@ pub fn scan_jaxrs(text: &str) -> Vec<Endpoint> {
                         http_method: method.clone(),
                         path: path.clone(),
                         handler: handler.clone(),
+                        name: None,
                         line: annotation_line,
                         unresolved,
                         jaxrs: true,
@@ -542,7 +606,19 @@ pub fn jaxrs_class_path(text: &str) -> String {
 fn spring_pending(name: &str, args: &str, line: u32) -> Option<Pending> {
     let methods = spring_methods(annotation_short_name(name), args)?;
     let (paths, unresolved) = value_paths(args);
-    Some(Pending { methods, paths, line, unresolved })
+    let name = split_args(args).iter().find_map(|arg| {
+        let value = named_arg(arg, "name")?;
+        if !value.starts_with('"') || crate::js_source::skip_string(value, 0) != value.len() {
+            return None;
+        }
+        let value = value.strip_prefix('"')?.strip_suffix('"')?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    });
+    Some(Pending { methods, paths, name, line, unresolved })
+}
+
+fn named_arg<'a>(arg: &'a str, key: &str) -> Option<&'a str> {
+    Some(arg.trim_start().strip_prefix(key)?.trim_start().strip_prefix('=')?.trim())
 }
 
 /// 参数：`name` 为注解简名，`args` 为括号内文本。
@@ -594,13 +670,9 @@ struct Slot {
 fn path_slot(args: &str) -> Option<Slot> {
     let segments = split_args(args);
     for segment in &segments {
-        let trimmed = segment.trim();
         for key in ["value", "path"] {
-            if let Some(rest) = trimmed.strip_prefix(key) {
-                let rest = rest.trim_start();
-                if let Some(value) = rest.strip_prefix('=') {
-                    return Some(Slot { text: value.trim().to_string() });
-                }
+            if let Some(value) = named_arg(segment, key) {
+                return Some(Slot { text: value.to_string() });
             }
         }
     }
@@ -748,18 +820,46 @@ fn jaxrs_method(name: &str) -> Option<HttpMethod> {
 }
 
 /// 参数：`line` 为一行源码。
-/// 核心流程：出现独立单词 class/interface/enum/record/object 即视为类型声明。
+/// 只识别声明前缀中的类型关键字，跳过修饰符和注解。
 pub(crate) fn is_type_line(line: &str) -> bool {
-    line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| matches!(word, "class" | "interface" | "enum" | "record" | "object"))
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(annotation) = rest.strip_prefix('@') {
+            if let Some((_, _, tail)) = parse_annotation(rest) {
+                rest = tail.trim_start();
+                continue;
+            }
+            let end = annotation.find(char::is_whitespace).unwrap_or(annotation.len());
+            if &annotation[..end] == "interface" {
+                return end < annotation.len();
+            }
+            rest = annotation[end..].trim_start();
+            continue;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        match word {
+            "class" | "interface" | "enum" | "record" | "object" => return true,
+            "public" | "protected" | "private" | "internal" | "abstract" | "static"
+            | "final" | "strictfp" | "sealed" | "non-sealed" | "open" | "data"
+            | "value" | "annotation" | "inner" | "companion" | "expect" | "actual" => {
+                rest = rest[end..].trim_start();
+            }
+            _ => return false,
+        }
+    }
 }
 
-/// 参数：`line` 为一行源码（已去首尾空白）。
-/// 核心流程：从 `@` 取到 `(`，中间去空白即注解名，返回（注解名，括号内文本）。
-fn parse_annotation(line: &str) -> Option<(&str, &str)> {
-    let at = line.find('@')?;
-    let open = line[at..].find('(')? + at;
-    Some((line[at + 1..open].trim(), &line[open + 1..]))
+/// 从源码开头读取带括号的注解，返回名称、括号内参数与剩余源码。
+fn parse_annotation(source: &str) -> Option<(&str, &str, &str)> {
+    let annotation = source.strip_prefix('@')?;
+    let name_end = annotation.find(|c: char| c == '(' || c.is_whitespace())?;
+    let args = annotation[name_end..].trim_start();
+    if !args.starts_with('(') {
+        return None;
+    }
+    let end = crate::js_source::balanced_end(args, 0)?;
+    Some((&annotation[..name_end], &args[1..end - 1], &args[end..]))
 }
 
 /// 参数：`text` 为任意一行片段。

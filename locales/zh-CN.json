@@ -1,6 +1,8 @@
 {
   "Restful Toolkit": "Restful 工具箱",
   "Restful Toolkit: Copy Full URL": "复制完整 URL",
+  "Restful Toolkit: Copy URL": "复制URL",
+  "Restful Toolkit: Copy All URLs": "复制全部URL",
   "Restful Toolkit: Copy Query Param": "复制 Query 参数",
   "Restful Toolkit: Copy RequestBody JSON": "复制请求体 JSON",
   "Restful Toolkit: Rebuild Route Index": "重建路由索引",

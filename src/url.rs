@@ -30,7 +30,7 @@ pub fn normalize_path(p: &str) -> String {
 /// 参数：`base_url` 为协议与主机（可带端口，如 `http://localhost:8080`）；
 /// `base_path` 为上下文路径 + 类级映射；`method_path` 为方法级映射。
 /// 核心流程：先去 `base_url` 末尾 `/`（去掉后为空则只返回相对路径）→
-/// 依序拼接 `base_path` 与 `method_path` → 交给 `normalize_path` 统一归一化，
+/// 用 `/` 拼接 `base_path` 与 `method_path` → 交给 `normalize_path` 统一归一化，
 /// 因此片段之间的斜杠不会重复。
 pub fn join_url(base_url: &str, base_path: &str, method_path: &str) -> String {
     let mut base = base_url.trim();
@@ -38,7 +38,7 @@ pub fn join_url(base_url: &str, base_path: &str, method_path: &str) -> String {
     while base.ends_with('/') && !base.ends_with("://") {
         base = &base[..base.len() - 1];
     }
-    let path = normalize_path(&format!("{}{}", base_path.trim(), method_path.trim()));
+    let path = normalize_path(&format!("{}/{}", base_path.trim(), method_path.trim()));
     if base.is_empty() {
         return path;
     }

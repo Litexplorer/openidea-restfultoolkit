@@ -356,6 +356,7 @@ fn push_react(
     out.push(Endpoint {
         http_method: HttpMethod::RequestMapping,
         path,
+        name: None,
         handler,
         line,
         unresolved,

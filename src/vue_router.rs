@@ -193,6 +193,7 @@ fn push_vue(
     out.push(Endpoint {
         http_method: HttpMethod::RequestMapping,
         path,
+        name: None,
         handler,
         line,
         unresolved,

@@ -186,6 +186,7 @@
   var total = 0;
   var hasMore = false;
   var indexState = "ready";
+  var focusTimer = null;
   var stateNotice = "";
   var errorText = "";
   var labels = {
@@ -291,7 +292,7 @@
         var primary = document.createElement("div");
         primary.className = "primary";
         primary.appendChild(makeSpan("path", item.path || ""));
-        if (item.handler) primary.appendChild(makeSpan("handler", item.handler));
+        if (item.name || item.handler) primary.appendChild(makeSpan("handler", item.name || item.handler));
         body.appendChild(primary);
         var secondary = document.createElement("div");
         secondary.className = "secondary";
@@ -369,6 +370,8 @@
       errorText = "";
       if (selected >= items.length) selected = items.length > 0 ? items.length - 1 : 0;
       render();
+      // 首批结果返回时，宿主可能才完成弹窗的焦点移交。
+      if (input.value === "" && shouldRefocus()) scheduleInitialFocus();
       return;
     }
     if (msg.type === "jump-result") {
@@ -408,6 +411,7 @@
     var dialog = window.openidea && window.openidea.dialog;
     if (!dialog || typeof dialog.close !== "function") return;
     closing = true;
+    clearTimeout(focusTimer);
     try {
       dialog.close();
     } catch (err) {
@@ -416,7 +420,7 @@
   }
 
   function focusInput() {
-    if (!input) return;
+    if (!input || closing) return;
     try {
       input.focus({ preventScroll: true });
     } catch (err) {
@@ -434,16 +438,15 @@
   }
 
   function scheduleInitialFocus() {
-    focusInput();
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(function () {
-        focusInput();
-        requestAnimationFrame(focusInput);
-      });
+    clearTimeout(focusTimer);
+    var deadline = Date.now() + 3000;
+    function retry() {
+      if (closing) return;
+      if (shouldRefocus() || document.activeElement === input) requestFocus();
+      if (document.hasFocus() && document.activeElement === input) return;
+      if (Date.now() < deadline) focusTimer = setTimeout(retry, 100);
     }
-    setTimeout(requestFocus, 0);
-    setTimeout(focusInput, 50);
-    setTimeout(focusInput, 200);
+    retry();
   }
 
   function shouldRefocus() {
@@ -457,14 +460,22 @@
       focusInput();
       return;
     }
-    if (shouldRefocus()) focusInput();
+    if (event.target === input || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!shouldRefocus() && document.activeElement !== input) return;
+    focusInput();
+    // 键盘事件的目标在捕获阶段之前就已经确定。首个字符可能仍以 body 为目标。
+    if (Array.from(event.key || "").length === 1 && !event.defaultPrevented) {
+      event.preventDefault();
+      input.setRangeText(event.key, input.selectionStart, input.selectionEnd, "end");
+      scheduleQuery();
+    }
   }
 
   function onAnyPointerCapture() {
     if (shouldRefocus()) focusInput();
   }
 
-  // Sandboxed popups may open without DOM focus; keep trying without blocking keys.
+  // 沙箱弹窗的宿主焦点可能晚于页面加载，需要等待焦点实际抵达页面。
   scheduleInitialFocus();
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", scheduleInitialFocus);

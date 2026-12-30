@@ -1,6 +1,8 @@
 {
   "Restful Toolkit": "Restful Toolkit",
   "Restful Toolkit: Copy Full URL": "Restful Toolkit: Copy Full URL",
+  "Restful Toolkit: Copy URL": "Restful Toolkit: Copy URL",
+  "Restful Toolkit: Copy All URLs": "Restful Toolkit: Copy All URLs",
   "Restful Toolkit: Copy Query Param": "Restful Toolkit: Copy Query Param",
   "Restful Toolkit: Copy RequestBody JSON": "Restful Toolkit: Copy RequestBody JSON",
   "Restful Toolkit: Rebuild Route Index": "Restful Toolkit: Rebuild Route Index",

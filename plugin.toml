@@ -24,6 +24,16 @@ title = "Restful Toolkit: Copy Full URL"
 category = "Restful Toolkit"
 
 [[contributes.commands]]
+id = "copy-url-path"
+title = "Restful Toolkit: Copy URL"
+category = "Restful Toolkit"
+
+[[contributes.commands]]
+id = "copy-all-url-paths"
+title = "Restful Toolkit: Copy All URLs"
+category = "Restful Toolkit"
+
+[[contributes.commands]]
 id = "copy-query-param"
 title = "Restful Toolkit: Copy Query Param"
 category = "Restful Toolkit"
@@ -136,7 +146,17 @@ files = ["**/*.java", "**/*.kt", "**/*.py", "**/*.tsx", "**/*.jsx", "**/*.ts", "
 [[contributes.menus]]
 menu = "editor.context"
 command = "copy-full-url"
-when = "editorLangId == java"
+when = "editorLangId == java || editorLangId == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-url-path"
+when = "editorLangId == java || editorLangId == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-all-url-paths"
+when = "editorLangId == java || editorLangId == kotlin"
 
 [[contributes.menus]]
 menu = "editor.context"

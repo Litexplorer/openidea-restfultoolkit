@@ -70,6 +70,12 @@ pub(crate) fn project_root(ctx: &Invocation) -> Option<String> {
 /// 命令 id：复制完整 URL。
 const CMD_COPY_FULL_URL: &str = "copy-full-url";
 
+/// 命令 id：复制 URL 路径。
+const CMD_COPY_URL_PATH: &str = "copy-url-path";
+
+/// 命令 id：复制当前方法的全部 URL 路径。
+const CMD_COPY_ALL_URL_PATHS: &str = "copy-all-url-paths";
+
 /// 命令 id：重建路由索引。
 const CMD_REFRESH_INDEX: &str = "refresh-index";
 
@@ -191,7 +197,7 @@ impl Plugin for RestfulToolkit {
         self.flush_pending(ctx);
     }
 
-    /// 参数：`id` 为命令 id，`ctx` 为调用上下文，`arg` 本迭代不用（相对 URL 留给后续迭代）。
+    /// 参数：`id` 为命令 id，`ctx` 为调用上下文，`arg` 为命令的可选参数。
     /// 核心流程：按 id 分发到复制或重建索引 → 成功时回报一句文案；未知命令、缺编辑器、
     /// 没解析到映射、缺项目都返回可读错误，不 panic。
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -219,6 +225,27 @@ impl Plugin for RestfulToolkit {
                     endpoint.http_method, full_url, endpoint.handler, endpoint.line
                 );
                 Ok(Some(message))
+            }
+            CMD_COPY_URL_PATH => {
+                let (_, full_url) = resolve(ctx)?;
+                let path = path_part(&full_url);
+                let note = copy_text(&path)?;
+                Ok(Some(format!("{note} {path}")))
+            }
+            CMD_COPY_ALL_URL_PATHS => {
+                let (base, prefixes, endpoints) = resolve_method(ctx)?;
+                let mut paths = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for prefix in &prefixes {
+                    for endpoint in &endpoints {
+                        let path = path_part(&url::join_url(&base, prefix, &endpoint.path));
+                        if seen.insert(path.clone()) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                let note = copy_text(&paths.join("\n"))?;
+                Ok(Some(format!("{note}: {} URLs", paths.len())))
             }
             CMD_REFRESH_INDEX => {
                 self.details.clear();
@@ -258,7 +285,7 @@ impl Plugin for RestfulToolkit {
                 let lines: Vec<String> = result
                     .hits
                     .iter()
-                    .map(|hit| format!("[{}] {} {}  ← {}:{}", hit.tag, hit.method, hit.path, hit.file, hit.line))
+                    .map(|hit| format!("{}  ← {}:{}", hit.title(), hit.file, hit.line))
                     .collect();
                 Ok(Some(lines.join("\n")))
             }
@@ -336,7 +363,7 @@ pub(crate) fn parse_search_request(text: &str) -> Result<SearchRequest, SearchRe
 }
 
 impl SearchProvider for RestfulToolkit {
-    /// 参数：`_category` 为分类 id（本插件只有 routes），`query` 为 URL 片段（可带 `*`），
+    /// 参数：`_category` 为分类 id（本插件只有 routes），`query` 为名称或路径搜索词（可带 `*`），
     /// `limit` 为条数上限，`ctx` 用于剥离 context-path 与校验跳转目标。
     /// 核心流程：交给统一搜索内核 → 转成宿主的 `Location` 结果，首条超限时置 `has_more`。
     fn search(&mut self, _category: &str, query: &str, limit: u32, ctx: &Invocation) -> Result<SearchPage, Error> {
@@ -349,8 +376,8 @@ impl SearchProvider for RestfulToolkit {
             .map(|hit| {
                 let line = hit.line.saturating_sub(1);
                 SearchItem {
+                    title: hit.title(),
                     id: hit.key,
-                    title: format!("[{}] {} {}", hit.tag, hit.method, hit.path),
                     description: Some(hit.description),
                     target: SearchTarget::Location(Location {
                         path: hit.file,
@@ -371,12 +398,23 @@ pub(crate) struct RouteHit {
     pub method: String,
     pub path: String,
     pub handler: String,
+    pub name: Option<String>,
     /// 跳转目标文件（有效 jump 优先，否则声明文件）。
     pub file: String,
     /// 跳转目标行（1 基）。
     pub line: u32,
     /// 兼容既有 Search Everywhere 的展示描述。
     pub description: String,
+}
+
+impl RouteHit {
+    fn title(&self) -> String {
+        let title = format!("[{}] {} {}", self.tag, self.method, self.path);
+        match &self.name {
+            Some(name) => format!("{title} — {name}"),
+            None => title,
+        }
+    }
 }
 
 /// 统一搜索结果：结构化命中列表、过滤后总数与是否被 limit 截断。
@@ -401,7 +439,7 @@ pub(crate) fn route_target(route: &index::Route, ctx: &Invocation) -> (String, u
 }
 
 /// 参数：`index` 为路由索引，`query` 为查询原文，`limit` 为最大命中数，`ctx` 为调用上下文。
-/// 核心流程：剥离完整 URL / context-path → 解析 ext/fw 过滤 → 匹配路径/文件/模块/方法/handler →
+/// 核心流程：剥离完整 URL / context-path → 解析 ext/fw 过滤 → 匹配名称、路径及来源 →
 /// 过滤后为空且是隐式后缀时按原样重试 → 空查询按模块分组、其余按路径稳定排序 →
 /// 截到 `limit` 并返回结构化命中与 `has_more`。
 pub(crate) fn search_routes(
@@ -412,10 +450,8 @@ pub(crate) fn search_routes(
 ) -> RouteSearchResult {
     let mut needle = path_part(query.trim());
     let context = context_path(ctx);
-    if !context.is_empty() {
-        if let Some(rest) = needle.strip_prefix(&context) {
-            needle = rest.to_string();
-        }
+    if !context.is_empty() && needle.get(..context.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&context)) {
+        needle = needle[context.len()..].to_string();
     }
     let raw = needle.clone();
     let (needle, filter, explicit) = parse_search_query(&needle);
@@ -423,8 +459,8 @@ pub(crate) fn search_routes(
         index
             .routes
             .iter()
-            .filter(|route| search_hit(route, needle))
             .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
+            .filter(|route| search_hit(route, needle))
             .cloned()
             .collect()
     };
@@ -463,6 +499,7 @@ pub(crate) fn search_routes(
                 method: route.method,
                 path: route.path,
                 handler: route.handler,
+                name: route.name,
                 file,
                 line,
                 description,
@@ -493,39 +530,43 @@ fn path_part(query: &str) -> String {
     }
 }
 
-/// 参数：`path` 为路由路径，`needle` 为搜索词（为空表示要默认建议）。
+/// 参数：`path` 为路由路径，`needle` 为已转小写的搜索词（为空表示要默认建议）。
 /// 核心流程：空查询全命中；含 `*` 走通配（`*` 匹配任意串），否则大小写不敏感子串。
 fn matches_query(path: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
     let path = path.to_lowercase();
-    let needle = needle.to_lowercase();
     if needle.contains('*') {
-        wildcard(&needle, &path)
+        wildcard(needle, &path)
     } else {
         // 根路径 `/` 的「反向包含」会把任何查询都命中，必须排除空路径与前缀。
         let literal = literal_prefix(&path);
-        path.contains(&needle)
+        path.contains(needle)
             || (path != "/" && !path.is_empty() && needle.contains(&path))
             || (!literal.is_empty() && needle.contains(literal))
     }
 }
 
-/// 参数：`path` 为路由路径。
-/// 核心流程：截到第一个 `{` 之前（去掉尾部 `/`），用来把「贴进来的完整 URL」按字面前缀命中。
-/// 参数：`route` 为一条路由，`needle` 为搜索词。
-/// 核心流程：路径、声明文件、跳转目标文件与模块名都参与匹配，便于按目录名找路由。
+/// 名称在前、地址在后按字符顺序匹配，并兼容现有路径通配符与来源搜索。
 pub(crate) fn search_hit(route: &index::Route, needle: &str) -> bool {
     let lower = needle.to_lowercase();
-    matches_query(&route.path, needle)
-        || matches_query(&route.file, needle)
-        || matches_query(route_file(route), needle)
-        || matches_query(&tree::module_of(&route.file), needle)
+    matches_query(&route.path, &lower)
+        || (!lower.contains('*') && matches_route_text(route, &lower))
+        || matches_query(&route.file, &lower)
+        || matches_query(route_file(route), &lower)
+        || matches_query(&tree::module_of(&route.file), &lower)
         || (!lower.is_empty()
             && (route.method.to_lowercase().contains(&lower) || route.handler.to_lowercase().contains(&lower)))
 }
 
+fn matches_route_text(route: &index::Route, needle: &str) -> bool {
+    let name = route.name.as_deref().unwrap_or_default();
+    let mut text = name.chars().chain([' ']).chain(route.path.chars()).flat_map(char::to_lowercase);
+    needle.chars().all(|wanted| text.any(|ch| ch == wanted))
+}
+
+/// 取路径变量之前的字面前缀，用于匹配粘贴进来的完整 URL。
 fn literal_prefix(path: &str) -> &str {
     let head = match path.find('{') {
         Some(at) => &path[..at],
@@ -827,6 +868,7 @@ impl RestfulToolkit {
                     "method": hit.method,
                     "path": hit.path,
                     "handler": hit.handler,
+                    "name": hit.name,
                     "file": hit.file,
                     "line": hit.line,
                     "location": format!("{}:{}", hit.file, hit.line),
@@ -1264,7 +1306,8 @@ fn request_from_endpoint(ctx: &Invocation) -> Result<(String, String, Option<Str
         Some(project) => base_url(project)?,
         None => default_base_url(),
     };
-    let base_path = index::class_path_above(&text, endpoint.line);
+    let base_path = index::class_paths_above(&text, endpoint.line)
+        .and_then(|paths| paths.into_iter().next()).unwrap_or_default();
     let url = url::join_url(&base, &base_path, &endpoint.path);
     let url = http::apply_path_vars(&url, &[]);
     let url = http::append_query(&url, &params::query_string(&list, lookup));
@@ -1427,11 +1470,17 @@ fn copy_body(ctx: &Invocation) -> Result<String, Error> {
 /// 核心流程：取编辑器全文与「光标所在方法」的映射（没有就以文件首个映射兜底），
 /// 供 copy-full-url / query / body / send 复用；缺编辑器或无映射报可读错误。
 fn current_method(ctx: &Invocation) -> Result<(String, scan::Endpoint), Error> {
+    let (text, endpoints, line) = editor_endpoints(ctx)?;
+    let endpoint = pick_endpoint(&endpoints, line).ok_or_else(|| tr("No route at the caret"))?;
+    Ok((text, endpoint.clone()))
+}
+
+fn editor_endpoints(ctx: &Invocation) -> Result<(String, Vec<scan::Endpoint>, u32), Error> {
     let editor = ctx.editor().ok_or("请在 Java 编辑器中运行：当前没有可读取的文件")?;
     let text = editor.document()?.text;
     let line = cursor_line(&editor);
-    let endpoint = pick_endpoint(scan::scan_any(&editor.path(), &text), line).ok_or(tr("No route at the caret"))?;
-    Ok((text, endpoint))
+    let endpoints = scan::scan_any(&editor.path(), &text);
+    Ok((text, endpoints, line))
 }
 
 /// 参数：`editor` 为聚焦编辑器。
@@ -1442,9 +1491,8 @@ fn cursor_line(editor: &TextEditor) -> u32 {
 
 /// 参数：`endpoints` 为文件内的端点，`line` 为光标行（1 基）。
 /// 核心流程：取注解行不晚于光标行的最后一条（即光标所在方法）；都不满足时回落第一条。
-fn pick_endpoint(endpoints: Vec<scan::Endpoint>, line: u32) -> Option<scan::Endpoint> {
-    let chosen = endpoints.iter().rfind(|endpoint| endpoint.line <= line).cloned();
-    chosen.or_else(|| endpoints.into_iter().next())
+fn pick_endpoint(endpoints: &[scan::Endpoint], line: u32) -> Option<&scan::Endpoint> {
+    endpoints.iter().rfind(|endpoint| endpoint.line <= line).or_else(|| endpoints.first())
 }
 
 /// 参数：`ctx` 为调用上下文。
@@ -1605,18 +1653,28 @@ fn copy_many_urls(ctx: &Invocation) -> Result<String, Error> {
     Ok(format!("{note}: {} URLs", urls.len()))
 }
 
-/// 参数：`ctx` 为命令调用上下文。
-/// 核心流程：取聚焦编辑器全文 → `scan::scan_file` 找映射方法 → 类级路径取该方法上方
-/// 最近的 `@RequestMapping` → 与 `base_url` 一起交给 `url::join_url` 拼装。
+/// 单条复制按声明顺序取首个类级路径和首个方法级路径。
 fn resolve(ctx: &Invocation) -> Result<(scan::Endpoint, String), Error> {
-    let (text, endpoint) = current_method(ctx)?;
+    let (base, prefixes, endpoints) = resolve_method(ctx)?;
+    let endpoint = endpoints.into_iter().next().ok_or_else(|| tr("No route at the caret"))?;
+    let prefix = prefixes.first().map_or("", String::as_str);
+    let full_url = url::join_url(&base, prefix, &endpoint.path);
+    Ok((endpoint, full_url))
+}
+
+/// 解析当前方法和所属类的映射，保留路径的声明顺序。
+fn resolve_method(ctx: &Invocation) -> Result<(String, Vec<String>, Vec<scan::Endpoint>), Error> {
+    let (text, mut endpoints, cursor) = editor_endpoints(ctx)?;
+    let selected = pick_endpoint(&endpoints, cursor).ok_or_else(|| tr("No route at the caret"))?;
+    let line = selected.line;
+    let handler = selected.handler.clone();
+    endpoints.retain(|endpoint| endpoint.line == line && endpoint.handler == handler);
     let base = match ctx.project() {
         Some(project) => base_url(&project)?,
         None => default_base_url(),
     };
-    let base_path = index::class_path_above(&text, endpoint.line);
-    let full_url = url::join_url(&base, &base_path, &endpoint.path);
-    Ok((endpoint, full_url))
+    let prefixes = index::class_paths_above(&text, line).unwrap_or_else(|| vec![String::new()]);
+    Ok((base, prefixes, endpoints))
 }
 
 /// 参数：`ctx` 为命令调用上下文。
@@ -1872,10 +1930,10 @@ fn looks_like_fastapi(text: &str) -> bool {
     scan::looks_like_fastapi(text)
 }
 
-/// 解析器版本：改变解析行为时自增，旧索引会被整份丢弃并全量重解析。
-pub const PARSER_VERSION: &str = "5";
+/// 解析器版本：改变解析行为时自增，使现有路由在下次刷新时全量重解析。
+pub const PARSER_VERSION: &str = "9";
 
-/// 落盘格式：`{"parser_version": "5", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "9", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -2390,6 +2448,7 @@ mod tests {
             method: "ANY".into(),
             path: path.into(),
             handler: "h".into(),
+            name: None,
             line: 3,
             file: file.into(),
             unresolved: false,
@@ -2428,6 +2487,57 @@ public class UserController {
         let message = RestfulToolkit::default().run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
         assert!(message.is_some(), "成功时应回报一条消息");
         assert_eq!(url_of(&host), "http://localhost:8080/api/v1/users/{id}");
+    }
+
+    #[test]
+    fn copies_only_the_url_path_with_context_and_path_variables() {
+        let host = MockHost::install();
+        host.add_file("application.properties", "server.port=10092\nserver.servlet.context-path=/dji\n");
+        host.open_editor("/project/UserController.java", "java", CONTROLLER, &[]);
+
+        RestfulToolkit::default().run_command(CMD_COPY_URL_PATH, &host.invocation(), None).unwrap();
+
+        assert_eq!(host.clipboard().as_deref(), Some("/dji/api/v1/users/{id}"));
+    }
+
+    #[test]
+    fn copies_mapping_combinations_for_the_current_method_in_declaration_order() {
+        let host = MockHost::install();
+        let source = r#"@RestController
+@RequestMapping(
+    name = "摄像头",
+    value = {"web", "mapi", "admin"}
+)
+class CameraController {
+    @GetMapping("health")
+    public void health() {}
+
+    @RequestMapping(value = {"operate", "reset"}, method = {RequestMethod.POST, RequestMethod.PUT})
+    public void operate() {}
+}
+"#;
+        let path = "/project/CameraController.java";
+        host.add_file("application.properties", "server.port=10092\nserver.servlet.context-path=/dji\n");
+        host.open_editor(path, "java", source, &[(10, 4, 10, 4)]);
+
+        let index = index::RouteIndex::from_files(vec![(path.to_string(), source.to_string())]);
+        let expected = ["/web/operate", "/web/reset", "/mapi/operate", "/mapi/reset", "/admin/operate", "/admin/reset"];
+        for method in ["POST", "PUT"] {
+            let actual: std::collections::HashSet<&str> = index.routes.iter()
+                .filter(|route| route.handler == "operate" && route.method == method)
+                .map(|route| route.path.as_str()).collect();
+            assert_eq!(actual, expected.into_iter().collect());
+        }
+
+        let ctx = host.invocation();
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_COPY_FULL_URL, &ctx, None).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some("http://localhost:10092/dji/web/operate"));
+        plugin.run_command(CMD_COPY_URL_PATH, &ctx, None).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some("/dji/web/operate"));
+        plugin.run_command(CMD_COPY_ALL_URL_PATHS, &ctx, None).unwrap();
+        let paths = expected.map(|path| format!("/dji{path}")).join("\n");
+        assert_eq!(host.clipboard().as_deref(), Some(paths.as_str()));
     }
 
     #[test]
@@ -2598,6 +2708,52 @@ public class UserController {
             "完整 URL 去掉 scheme/host/port 后按前缀命中"
         );
         assert!(plugin.search("routes", "nothing", 10, &host.invocation()).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn search_matches_ordered_characters_across_spring_route_names_and_paths() {
+        let host = MockHost::install();
+        host.add_file("src/GimbalController.java", r#"
+@RestController
+@RequestMapping("/web/device/gimbal/operate")
+class GimbalController {
+    /** 被注解名称覆盖的文档 */
+    @PostMapping(
+        name = "转动云台到指定姿态, msgId = 100",
+        path = "/rotateGimbalAction"
+    )
+    public void rotate() {}
+
+    /**
+     * 查看云台当前角度, msgId = 101
+     * @param device 设备编号
+     */
+    @Deprecated
+    @GetMapping(path = "/readGimbalAngle", name = " ")
+    public void angle(String device) {}
+
+    @GetMapping("/status")
+    public void status() {}
+}
+"#);
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
+        let index = current_index(&host);
+        let ctx = host.invocation();
+        let result = search_routes(&index, "云台姿态rOTATEGimbALAction", 10, &ctx);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].path, "/web/device/gimbal/operate/rotateGimbalAction");
+        assert_eq!(result.hits[0].name.as_deref(), Some("转动云台到指定姿态, msgId = 100"));
+        assert_eq!(search_routes(&index, "WEBDVCRotAct", 10, &ctx).total, 1);
+        for query in ["姿态云台", "被注解名称覆盖的文档", "设备编号", "姿态姿态", "rotateGimbalAction云台"] {
+            assert_eq!(search_routes(&index, query, 10, &ctx).total, 0, "{query}");
+        }
+        let page = plugin.search("routes", "云台角度READangle ext:java", 10, &ctx).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].title.ends_with("查看云台当前角度, msgId = 101"));
+        let popup = plugin.search_response(1, "云台角度READangle", &ctx);
+        assert_eq!(popup["items"][0]["name"], "查看云台当前角度, msgId = 101");
+        assert!(search_routes(&index, "/status", 10, &ctx).hits[0].name.is_none());
     }
 
     #[test]
@@ -2776,6 +2932,33 @@ public class UserController {
         RestfulToolkit::default().run_command(CMD_COPY_MANY_URLS, &host.invocation(), None).unwrap();
         let copied = host.clipboard().unwrap_or_default();
         assert_eq!(copied, "http://localhost:8080/api/v1/users/{id}\n\nhttp://localhost:8080/api/v1/others", "{copied}");
+    }
+
+    #[test]
+    fn spring_mapping_paths_ignore_name_in_copied_url_and_index() {
+        let host = MockHost::install();
+        let mut plugin = RestfulToolkit::default();
+        for (class_args, prefixes) in [
+            (r#"name = "操控3", value = {"web/operate", "mapi/operate"}"#, &["/web/operate", "/mapi/operate"][..]),
+            (r#"value = {"web/operate", "mapi/operate"}, name = "操控3""#, &["/web/operate", "/mapi/operate"]),
+            (r#"name = "操控3", path = "web/operate""#, &["/web/operate"]),
+            (r#"name = "操控3""#, &[""]),
+        ] {
+            for mapping in ["RequestMapping", "PostMapping", "GetMapping"] {
+                let source = format!(
+                    "@RestController(\"controller\") @RequestMapping({class_args})\npublic class C {{\n    @{mapping}(name = \"方法\", path = \"status\")\n    public void status() {{\n    }}\n}}\n"
+                );
+                let path = "/project/C.java";
+                host.open_editor(path, "java", &source, &[]);
+                plugin.run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
+                assert_eq!(url_of(&host), format!("http://localhost:8080{}/status", prefixes[0]));
+
+                let index = index::RouteIndex::from_files(vec![(path.to_string(), source)]);
+                let paths: Vec<_> = index.routes.into_iter().map(|route| route.path).collect();
+                let expected: Vec<_> = prefixes.iter().map(|prefix| format!("{prefix}/status")).collect();
+                assert_eq!(paths, expected);
+            }
+        }
     }
 
     #[test]
@@ -3898,6 +4081,7 @@ export default [
             method: method.into(),
             path: path.into(),
             handler: handler.into(),
+            name: None,
             line: 3,
             file: "/project/src/UserController.java".into(),
             unresolved: false,
@@ -3923,6 +4107,7 @@ export default [
                 method: "GET".into(),
                 path: format!("/api/users/{i:05}"),
                 handler: "get".into(),
+                name: None,
                 line: 1,
                 file: "/project/A.java".into(),
                 unresolved: false,
@@ -3975,7 +4160,7 @@ export default [
 
     #[test]
     fn goto_route_shortcut_and_search_popup_focus_escape_contract() {
-        let manifest = include_str!("../plugin.toml");
+        let manifest = include_str!("../plugin.toml").replace("\r\n", "\n");
         let keymap = "[[contributes.keymaps]]\ncommand = \"goto-route\"\nkey = \"Ctrl+Alt+Backslash\"\nmac = \"Meta+Alt+Backslash\"";
         assert!(
             manifest.contains(keymap),
@@ -4016,7 +4201,9 @@ export default [
                 && page.contains("window.addEventListener(\"load\", scheduleInitialFocus)")
                 && page.contains("window.addEventListener(\"keydown\", onAnyKeyCapture, true)")
                 && page.contains("window.addEventListener(\"pointerdown\", onAnyPointerCapture, true)")
-                && page.contains("window.addEventListener(\"focus\", focusInput)"),
+                && page.contains("window.addEventListener(\"focus\", focusInput)")
+                && page.contains("document.hasFocus() && document.activeElement === input")
+                && page.contains("input.setRangeText(event.key"),
             "沙箱下要有安装/加载重试与 keydown/pointerdown 捕获阶段的兜底聚焦"
         );
         assert!(
@@ -4362,6 +4549,44 @@ public class TwoController {
         host.open_editor("/project/TwoController.java", "java", TWO_METHODS, &[(11, 4, 11, 4)]);
         RestfulToolkit::default().run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
         assert_eq!(url_of(&host), "http://localhost:8080/api/second");
+    }
+
+    #[test]
+    fn copies_the_mapping_of_methods_with_class_literals_in_parameter_annotations() {
+        let host = MockHost::install();
+        let source = r#"@RestController
+@RequestMapping("/web/hyAlarmInfo")
+class AlarmController {
+    @PostMapping("/uav")
+    public void uav() {}
+
+    @GetMapping("/achievement")
+    public Object achievement(@RequestParam("id") @JsonSerialize(using = ToStringSerializer.class) Long id) {
+        return null;
+    }
+
+    @GetMapping("/getPlayUrl")
+    public Object getPlayUrl(@RequestParam("id") @JsonSerialize(using = ToStringSerializer.class) Long id) {
+        return null;
+    }
+}
+"#;
+        let file = "/project/AlarmController.java";
+        let index = index::RouteIndex::from_files(vec![(file.to_string(), source.to_string())]);
+        assert_eq!(index.routes.len(), 3);
+        let mut plugin = RestfulToolkit::default();
+        for (line, handler) in [(7, "achievement"), (12, "getPlayUrl")] {
+            let path = format!("/web/hyAlarmInfo/{handler}");
+            assert!(index.routes.iter().any(|route| route.handler == handler && route.path == path));
+            host.open_editor(file, "java", source, &[(line, 4, line, 4)]);
+            let ctx = host.invocation();
+            plugin.run_command(CMD_COPY_FULL_URL, &ctx, None).unwrap();
+            assert_eq!(url_of(&host), format!("http://localhost:8080{path}"));
+            for command in [CMD_COPY_URL_PATH, CMD_COPY_ALL_URL_PATHS] {
+                plugin.run_command(command, &ctx, None).unwrap();
+                assert_eq!(host.clipboard().as_deref(), Some(path.as_str()));
+            }
+        }
     }
 
     #[test]

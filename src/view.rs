@@ -176,6 +176,7 @@ mod tests {
             method: "GET".into(),
             path: path.into(),
             handler: "get".into(),
+            name: None,
             line,
             file: "/project/web/src/main/java/UserController.java".into(),
             unresolved: false,
